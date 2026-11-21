@@ -331,12 +331,16 @@ static char **build_argv_from_table(lua_State *L, int tidx) {
     return argv;
 }
 
-/* Build envp from the `env` table + inherited environ. Missing entry
- * inherits; supplied entry overrides. Returned array is malloc'd; each
- * user entry is a fresh strdup ("K=V") — caller frees strings then array. */
-static char **build_envp(lua_State *L, int tidx) {
+/* Build envp from the `env` table. By default, missing entries inherit from
+ * environ; when clear_env is true, only the supplied table is used. Returned
+ * array is malloc'd; each user entry is a fresh strdup ("K=V"). */
+static char **build_envp(lua_State *L, int tidx, int clear_env) {
     extern char **environ;
-    if (lua_isnoneornil(L, tidx)) return NULL;
+    if (lua_isnoneornil(L, tidx)) {
+        if (!clear_env) return NULL;
+        char **empty = (char **)calloc(1, sizeof(char *));
+        return empty;
+    }
     luaL_checktype(L, tidx, LUA_TTABLE);
 
     /* Collect user entries first (they win over inherited env). */
@@ -368,7 +372,7 @@ static char **build_envp(lua_State *L, int tidx) {
     }
 
     /* Append inherited environ entries whose KEY isn't already shadowed. */
-    for (int i = 0; environ[i]; i++) {
+    if (!clear_env) for (int i = 0; environ[i]; i++) {
         const char *e = environ[i];
         const char *eq = strchr(e, '=');
         size_t klen = eq ? (size_t)(eq - e) : strlen(e);
@@ -455,8 +459,12 @@ static int l_spawn(lua_State *L) {
     lua_pop(L, 1);
 
     /* --- env --- */
+    int clear_env = 0;
+    lua_getfield(L, 1, "clear_env");
+    if (!lua_isnil(L, -1)) clear_env = lua_toboolean(L, -1);
+    lua_pop(L, 1);
     lua_getfield(L, 1, "env");
-    char **envp = build_envp(L, lua_gettop(L));
+    char **envp = build_envp(L, lua_gettop(L), clear_env);
     lua_pop(L, 1);
 
     /* --- pipe / pty setup ------------------------------------------- */

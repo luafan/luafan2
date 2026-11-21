@@ -9,6 +9,7 @@
  *     ondisconnected  = function(reason, exit) end,   -- optional
  *     capture_stderr  = true,                         -- default true
  *     env             = { KEY = "value", ... },       -- overrides env
+ *     clear_env       = false,                        -- do not inherit host env
  *     process_group   = false,                        -- close kills group
  *     pty             = false,                        -- allocate a pty
  *   } -> popen userdata | nil, err

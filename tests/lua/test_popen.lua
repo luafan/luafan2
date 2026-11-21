@@ -134,6 +134,19 @@ s:test("env override injects a variable the child can see", function()
   end)
 end)
 
+s:test("clear_env prevents inherited variables while keeping explicit env", function()
+  with_loop(function()
+    local p = assert(popen.spawn{
+      command = {"sh", "-c", "printf '%s|%s' \"$PATH\" \"$LUAN_CLEAR_ENV_SENTINEL\""},
+      env = {PATH = "/test/path", LUAN_CLEAR_ENV_SENTINEL = "visible"},
+      clear_env = true,
+    })
+    local out, _, code = drain(p)
+    T.truthy(out == "/test/path|visible")
+    T.truthy(code == 0)
+  end)
+end)
+
 -- ---------------------------------------------------------------------------
 -- Metadata + lifecycle
 -- ---------------------------------------------------------------------------
