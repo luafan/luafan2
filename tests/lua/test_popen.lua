@@ -12,12 +12,14 @@ local popen = fan.popen
 local s = T.suite("fan.popen (M12)")
 
 local function with_loop(body)
+  local ok, err
   fan.spawn(function()
-    local ok, err = pcall(body)
+    ok, err = pcall(body)
     fan.loopbreak()
-    if not ok then error(err, 0) end
   end)
   fan.loop()
+  -- Coroutine errors may only be logged by fan.spawn; rethrow on the runner.
+  if not ok then error(err or "test coroutine did not complete", 0) end
 end
 
 -- Drain a popen to EOF, concatenating stdout and stderr separately.
@@ -136,14 +138,51 @@ end)
 
 s:test("clear_env prevents inherited variables while keeping explicit env", function()
   with_loop(function()
+    -- Inspect exec's environment directly: shells may invent HOME/PATH/PWD.
+    -- An absolute executable is essential when overriding PATH on macOS.
+    local function environment(opts)
+      opts.command = {"/usr/bin/env"}
+      local p = assert(popen.spawn(opts))
+      local out, err, code, why = drain(p)
+      p:close()
+      T.eq(code, 0)
+      T.eq(why, "exit")
+      T.eq(err, "")
+      local values = {}
+      for key, value in out:gmatch("([^=\n]+)=([^\n]*)\n") do values[key] = value end
+      return values, out
+    end
+    local baseline = environment({})
+    local inherited_key
+    for _,key in ipairs({"LUAN_CLEAR_ENV_INHERITED", "HOME", "LUA_PATH"}) do
+      local value = os.getenv(key)
+      if value and value ~= "" then
+        T.eq(baseline[key], value)
+        inherited_key = key
+        break
+      end
+    end
+    T.truthy(inherited_key, "runner must supply a nonempty inherited variable")
+    local explicit = {PATH = "/test/path", LUAN_CLEAR_ENV_SENTINEL = "visible"}
+    local cleared = environment({env = explicit, clear_env = true})
+    T.eq(cleared.PATH, explicit.PATH)
+    T.eq(cleared.LUAN_CLEAR_ENV_SENTINEL, "visible")
+    T.eq(cleared[inherited_key], nil)
+    local count = 0
+    for _ in pairs(cleared) do count = count + 1 end
+    T.eq(count, 2)
+    local _, empty = environment({clear_env = true})
+    T.eq(#empty, 0)
+    local _, empty_table = environment({env = {}, clear_env = true})
+    T.eq(#empty_table, 0)
+    -- Also preserve the original shell-visible explicit override contract.
     local p = assert(popen.spawn{
-      command = {"sh", "-c", "printf '%s|%s' \"$PATH\" \"$LUAN_CLEAR_ENV_SENTINEL\""},
-      env = {PATH = "/test/path", LUAN_CLEAR_ENV_SENTINEL = "visible"},
-      clear_env = true,
+      command = {"/bin/sh", "-c", "printf '%s|%s' \"$PATH\" \"$LUAN_CLEAR_ENV_SENTINEL\""},
+      env = explicit, clear_env = true,
     })
     local out, _, code = drain(p)
-    T.truthy(out == "/test/path|visible")
-    T.truthy(code == 0)
+    T.eq(out, "/test/path|visible")
+    T.eq(code, 0)
   end)
 end)
 
@@ -364,6 +403,180 @@ s:test("recv outside a coroutine errors", function()
     -- when the fast-path (chunk queued OR reap done) is available.
     local d, _, _ = p:recv()
     T.truthy(d == nil)
+  end)
+end)
+
+s:test("grouped close escalates only against the owned child group", function()
+  with_loop(function()
+    local p = assert(popen.spawn{
+      command = {"/bin/sh", "-c", "trap '' TERM; printf ready; exec sleep 5"},
+      process_group = true,
+    })
+    local pid = p:getpid()
+    local ready = ""
+    while #ready < 5 do
+      local data, which = p:recv()
+      T.truthy(data ~= nil)
+      T.eq(which, "stdout")
+      ready = ready .. data
+    end
+    T.eq(ready, "ready")
+    T.eq(fan.posix.getpgid(pid), pid)
+    T.truthy(pid ~= fan.posix.getpgid(0))
+    p:close()
+    local _, why, code = p:recv()
+    T.eq(why, "signal")
+    T.eq(code, 128 + fan.posix.signals.SIGKILL)
+    T.truthy(fan.posix.kill(fan.posix.getpid(), 0))
+  end)
+end)
+
+s:test("GC closes a ready grouped child without signalling the host", function()
+  with_loop(function()
+    local pid
+    do
+      local p = assert(popen.spawn{
+        command = {"/bin/sh", "-c", "printf ready; exec sleep 5"},
+        process_group = true,
+      })
+      pid = p:getpid()
+      -- Output is emitted after the child's setpgid, not merely after fork.
+      local ready = ""
+      while #ready < 5 do
+        local data, which = p:recv()
+        T.truthy(data ~= nil)
+        T.eq(which, "stdout")
+        ready = ready .. data
+      end
+      T.eq(ready, "ready")
+      T.eq(fan.posix.getpgid(pid), pid)
+      T.truthy(pid ~= fan.posix.getpgid(0))
+    end
+    collectgarbage("collect")
+    T.truthy(not fan.posix.kill(pid, 0))
+    T.truthy(fan.posix.kill(fan.posix.getpid(), 0))
+  end)
+end)
+
+s:test("callback and raw grouped subprocesses complete concurrently", function()
+  with_loop(function()
+    local shim = require("fan.popen")
+    local completed = 0
+    local callbacks, raws = {}, {}
+    for i = 1, 12 do
+      local result = {out = "", err = "", disconnects = 0}
+      callbacks[i] = result
+      local p = assert(shim.spawn{
+        command = {"/bin/sh", "-c", "printf callback"},
+        process_group = true,
+        -- The shim pcalls callbacks: record only, assert in the test coroutine.
+        onread = function(data) result.out = result.out .. data end,
+        onstderr = function(data) result.err = result.err .. data end,
+        ondisconnected = function(why, code)
+          result.why, result.code = why, code
+          result.disconnects = result.disconnects + 1
+          completed = completed + 1
+        end,
+      })
+      p:close_stdin()
+      local raw_result = {}
+      raws[i] = raw_result
+      fan.spawn(function()
+        raw_result.ok, raw_result.error = pcall(function()
+          local raw = assert(popen.spawn{
+            command = {"/bin/sh", "-c", "printf raw"}, process_group = true,
+          })
+          raw_result.out, raw_result.err, raw_result.code, raw_result.why = drain(raw)
+          raw:close()
+        end)
+        completed = completed + 1
+      end)
+    end
+    local deadline = fan.gettime() + 10
+    while completed < 24 and fan.gettime() < deadline do fan.sleep(0.01) end
+    T.eq(completed, 24)
+    for i = 1, 12 do
+      local cb, raw = callbacks[i], raws[i]
+      T.eq(cb.disconnects, 1)
+      T.eq(cb.out, "callback")
+      T.eq(cb.err, "")
+      T.eq(cb.why, "exit")
+      T.eq(cb.code, 0)
+      T.truthy(raw.ok, tostring(raw.error))
+      T.eq(raw.why, "exit")
+      T.eq(raw.code, 0)
+      T.eq(raw.out, "raw")
+      T.eq(raw.err, "")
+    end
+    collectgarbage("collect")
+    T.truthy(fan.posix.kill(fan.posix.getpid(), 0))
+  end)
+end)
+
+-- No child-output handshake: spawn itself must establish the owned group.
+for _,pty in ipairs({false, true}) do
+  local mode = pty and "PTY" or "pipe"
+  s:test(mode .. " grouped immediate close reaps the child", function()
+    with_loop(function()
+      local host_group = fan.posix.getpgid(0)
+      for _ = 1, 32 do
+        local p = assert(popen.spawn{
+          command = {"/bin/sleep", "5"}, pty = pty, process_group = true,
+        })
+        local pid = p:getpid()
+        T.eq(fan.posix.getpgid(pid), pid)
+        T.truthy(pid ~= host_group)
+        p:close()
+        local data, why, code = p:recv()
+        T.eq(data, nil)
+        T.eq(why, "signal")
+        -- Closing a controlling PTY can deliver SIGHUP before SIGTERM.
+        T.truthy(code == 143 or code == 137 or (pty and code == 129))
+        T.falsy(fan.posix.kill(pid, 0))
+        T.falsy(fan.posix.kill(-pid, 0))
+        T.eq(fan.posix.getpgid(0), host_group)
+      end
+    end)
+  end)
+  s:test(mode .. " grouped immediate GC reaps the child", function()
+    with_loop(function()
+      local host_group = fan.posix.getpgid(0)
+      for _ = 1, 32 do
+        local pid
+        do
+          local p = assert(popen.spawn{
+            command = {"/bin/sleep", "5"}, pty = pty, process_group = true,
+          })
+          pid = p:getpid()
+          T.eq(fan.posix.getpgid(pid), pid)
+          T.truthy(pid ~= host_group)
+        end
+        collectgarbage("collect")
+        T.falsy(fan.posix.kill(pid, 0))
+        T.falsy(fan.posix.kill(-pid, 0))
+        T.eq(fan.posix.getpgid(0), host_group)
+      end
+    end)
+  end)
+end
+
+s:test("PTY plus process_group owns a group and controlling terminal", function()
+  with_loop(function()
+    local p = assert(popen.spawn{
+      command = {"/bin/sh", "-c", "read token; tty < /dev/tty; printf '%s' \"$token\""},
+      pty = true, process_group = true,
+    })
+    local pid = p:getpid()
+    T.eq(fan.posix.getpgid(pid), pid)
+    T.truthy(pid ~= fan.posix.getpgid(0))
+    T.eq(p:send("terminal-ready\n"), 15)
+    local out, err, code, why = drain(p)
+    T.truthy(out:find("/dev/", 1, true))
+    T.truthy(out:find("terminal-ready", 1, true))
+    T.eq(err, "")
+    T.eq(why, "exit")
+    T.eq(code, 0)
+    p:close()
   end)
 end)
 

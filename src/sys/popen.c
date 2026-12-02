@@ -33,6 +33,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +43,7 @@
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 /* forkpty lives in <pty.h> (Linux/glibc) or <util.h> (BSD/macOS). */
@@ -124,6 +126,28 @@ static void set_nonblock(int fd) {
 static void set_cloexec(int fd) {
     int fl = fcntl(fd, F_GETFD, 0);
     if (fl >= 0) fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+}
+
+/* PTY setup is a tiny pre-exec handshake, not an exec-success protocol.
+ * Bound the wait even across EINTR; a stopped child must not hang spawn. */
+static int wait_pty_ready(int fd) {
+    struct timespec start, now;
+    if (clock_gettime(CLOCK_MONOTONIC, &start) < 0) return errno;
+    for (;;) {
+        if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) return errno;
+        long elapsed = (now.tv_sec - start.tv_sec) * 1000L
+                     + (now.tv_nsec - start.tv_nsec) / 1000000L;
+        if (elapsed >= 1000) return ETIMEDOUT;
+        struct pollfd ready = {fd, POLLIN, 0};
+        int rc = poll(&ready, 1, (int)(1000 - elapsed));
+        if (rc < 0) { if (errno == EINTR) continue; return errno; }
+        if (rc == 0) return ETIMEDOUT;
+        int child_error = 0;
+        ssize_t n = read(fd, &child_error, sizeof(child_error));
+        if (n < 0 && errno == EINTR) continue;
+        if (n != (ssize_t)sizeof(child_error)) return n < 0 ? errno : EIO;
+        return child_error;
+    }
 }
 
 static void close_inherited_fds(void) {
@@ -472,6 +496,7 @@ static int l_spawn(lua_State *L) {
     int p_out[2] = {-1, -1};
     int p_err[2] = {-1, -1};
     int pty_master = -1, pty_slave = -1;
+    int p_ready[2] = {-1, -1};
 
     if (want_pty) {
         if (openpty(&pty_master, &pty_slave, NULL, NULL, NULL) < 0) {   /* LCOV_EXCL_START */
@@ -480,6 +505,16 @@ static int l_spawn(lua_State *L) {
             lua_pushfstring(L, "openpty: %s", strerror(errno));
             return 2;
         }                                                               /* LCOV_EXCL_STOP */
+        if (pipe(p_ready) < 0) {                                         /* LCOV_EXCL_START */
+            int save = errno;
+            close(pty_master); close(pty_slave);
+            free(argv); free(argv_strdup); free_owned_envp(envp);
+            lua_pushnil(L);
+            lua_pushfstring(L, "pty handshake pipe: %s", strerror(save));
+            return 2;
+        }                                                               /* LCOV_EXCL_STOP */
+        set_cloexec(p_ready[0]);
+        set_cloexec(p_ready[1]);
     } else {
         if (pipe(p_in) < 0 || pipe(p_out) < 0
                 || (capture_stderr && pipe(p_err) < 0)) {               /* LCOV_EXCL_START */
@@ -500,7 +535,10 @@ static int l_spawn(lua_State *L) {
     pid_t pid = fork();
     if (pid < 0) {                                                      /* LCOV_EXCL_START */
         int save = errno;
-        if (want_pty) { close(pty_master); close(pty_slave); }
+        if (want_pty) {
+            close(pty_master); close(pty_slave);
+            close(p_ready[0]); close(p_ready[1]);
+        }
         else {
             close(p_in[0]);  close(p_in[1]);
             close(p_out[0]); close(p_out[1]);
@@ -518,17 +556,25 @@ static int l_spawn(lua_State *L) {
          * image before any gcov flush can run. Correctness is validated
          * end-to-end (pty attach, stdout capture, exit codes). */
         /* LCOV_EXCL_START */
-        if (process_group) setpgid(0, 0);
         if (want_pty) {
-            /* setsid + TIOCSCTTY makes the pty our controlling terminal. */
-            setsid();
-            ioctl(pty_slave, TIOCSCTTY, 0);
+            close(p_ready[0]);
+            /* setsid creates the PTY session AND its process group. */
+            int setup_error = 0;
+            if (setsid() < 0 || ioctl(pty_slave, TIOCSCTTY, 0) < 0)
+                setup_error = errno;
+            ssize_t sent;
+            do { sent = write(p_ready[1], &setup_error, sizeof(setup_error)); }
+            while (sent < 0 && errno == EINTR);
+            close(p_ready[1]);
+            if (setup_error || sent != (ssize_t)sizeof(setup_error)) _exit(127);
             dup2(pty_slave, STDIN_FILENO);
             dup2(pty_slave, STDOUT_FILENO);
             dup2(pty_slave, STDERR_FILENO);
             if (pty_slave > 2) close(pty_slave);
             close(pty_master);
         } else {
+            if (process_group && setpgid(0, 0) < 0 && getpgrp() != getpid())
+                _exit(127);
             dup2(p_in[0],  STDIN_FILENO);
             dup2(p_out[1], STDOUT_FILENO);
             if (capture_stderr) dup2(p_err[1], STDERR_FILENO);
@@ -558,18 +604,37 @@ static int l_spawn(lua_State *L) {
     }
 
     /* ---- PARENT ---- */
-    /* No fan_loop_reinit_after_fork here: reinit is only needed in the
-     * child, and this fork's child is about to execvp anyway (dropping
-     * all inherited fds via CLOEXEC + explicit dup2). */
+    /* Pipe children establish the group on both sides of fork. PTY children
+     * must become session leaders first; parent setpgid would break setsid. */
+    int startup_error = 0;
     if (want_pty) {
+        close(p_ready[1]);
+        startup_error = wait_pty_ready(p_ready[0]);
+        close(p_ready[0]);
         close(pty_slave);
     } else {
+        if (process_group && setpgid(pid, pid) < 0) {
+            int save = errno;
+            /* The child may already have grouped and exec'd (or exited).
+             * errno varies by OS; accept only the verified owned group. */
+            if (getpgid(pid) != pid) startup_error = save;
+        }
         close(p_in[0]);
         close(p_out[1]);
         if (capture_stderr) close(p_err[1]);
     }
 
     free(argv); free(argv_strdup); free_owned_envp(envp);
+    if (startup_error) {
+        if (want_pty) close(pty_master);
+        else { close(p_in[1]); close(p_out[0]); if (capture_stderr) close(p_err[0]); }
+        /* No handle escapes with an unconfirmed group/session. */
+        kill(pid, SIGKILL);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        lua_pushnil(L);
+        lua_pushfstring(L, "popen setup: %s", strerror(startup_error));
+        return 2;
+    }
 
     /* --- build userdata --------------------------------------------- */
     popen_t **slot = (popen_t **)lua_newuserdata(L, sizeof(popen_t *));
