@@ -40,13 +40,53 @@ local function html_escape(str)
               :gsub('"', "&quot;"):gsub("'", "&#39;")
 end
 
+local limits = {file_cache = 1024, body_cache = 1024, gzip_cache = 1024}
+local budgets = {file_cache = 1024 * 100, body_cache = 1024 * 100 * 1024, gzip_cache = 1024 * 100 * 1024}
+local function rebuild(id, old)
+    local cache = lru.new(math.max(1, limits[id]), budgets[id])
+    if old and limits[id] > 0 then
+        local entries = {}
+        for key, value in old:pairs() do entries[#entries + 1] = {key, value} end
+        for i = #entries, 1, -1 do
+            local entry = entries[i]
+            local bytes = id == "file_cache" and 100 or #entry[2]
+            if bytes <= budgets[id] then cache:set(entry[1], entry[2], bytes) end
+        end
+    end
+    return cache
+end
 local function reset_cache()
-    file_cache = lru.new(1024, 1024 * 100)
-    body_cache = lru.new(1024, 1024 * 100 * 1024)
-    gzip_cache = lru.new(1024, 1024 * 100 * 1024)
+    file_cache = rebuild("file_cache")
+    body_cache = rebuild("body_cache")
+    gzip_cache = rebuild("gzip_cache")
 end
 
 reset_cache()
+
+-- Luan may register these caches; standalone webase remains independent.
+local ok_manager, manager = pcall(require, "cache_manager")
+if ok_manager then
+    local labels = {file_cache = "Static file metadata", body_cache = "Static file bodies", gzip_cache = "Static gzip bodies"}
+    local function register(id)
+        local function get() return id == "file_cache" and file_cache or id == "body_cache" and body_cache or gzip_cache end
+        local function replace(value)
+            if id == "file_cache" then file_cache = value
+            elseif id == "body_cache" then body_cache = value
+            else gzip_cache = value end
+        end
+        manager.register("webfile." .. id, {label = labels[id], default = 1024,
+            description = "Rebuilt from source files; disk files are not deleted."}, {
+            stats = function() local s = get():stats(); s.max_size = limits[id]; return s end,
+            clear = function() replace(rebuild(id)) end,
+            resize = function(value)
+                if value == limits[id] then return end
+                limits[id] = value
+                replace(rebuild(id, get()))
+            end,
+        })
+    end
+    register("file_cache"); register("body_cache"); register("gzip_cache")
+end
 
 local function split(str, pat)
     local t = {}
@@ -77,7 +117,7 @@ local function get_file_info(path)
         -- v1 stored the whole `lfs.attributes` table on `file_info.attr`;
         -- v2's fan.posix.stat is API-compatible (mode / size / mtime).
         file_info.attr = posix.stat(path)
-        file_cache:set(path, file_info, 100)
+        if limits.file_cache > 0 then file_cache:set(path, file_info, 100) end
     end
 
     return file_info
@@ -92,7 +132,7 @@ local function get_file_body(file_info)
             body = f:read("*all")
             f:close()
 
-            body_cache:set(path, body, #(body))
+            if limits.body_cache > 0 and #body <= budgets.body_cache then body_cache:set(path, body, #body) end
             print("load body", file_info.path)
         end
     end
@@ -122,7 +162,7 @@ local function get_file_gzip_body(file_info)
     local gbody = zlib.gzip_compress(body)
     if not gbody then return nil end  -- compressor unavailable / errored
 
-    gzip_cache:set(path, gbody, #gbody)
+    if limits.gzip_cache > 0 and #gbody <= budgets.gzip_cache then gzip_cache:set(path, gbody, #gbody) end
     return gbody
 end
 
