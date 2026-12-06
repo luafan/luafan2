@@ -334,6 +334,13 @@ add_dependencies(fan fan_module)
 # required — dropping it keeps the executable's dynamic symbol table small.
 set_target_properties(fan PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 
+# OpenWrt's cmake.mk invokes the standard install target during package
+# compilation. Keep it valid even though the package recipe also assembles
+# its final filesystem layout explicitly.
+install(TARGETS fan fan_module
+    RUNTIME DESTINATION bin
+    LIBRARY DESTINATION bin)
+
 # ---- C unit test runner ----
 if(LUAFAN2_TESTING)
     enable_testing()

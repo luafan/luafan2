@@ -21,6 +21,10 @@ runtime — no compilers, no headers, no rocks. See
 Both release images are multi-stage:
 1. **builder** — full `-dev` packages (apt on ubuntu, apk on alpine) →
    `cmake --build --target fan -DCMAKE_BUILD_TYPE=Release` → `strip`.
+   `CMakeLists.txt` also declares standard install rules for `fan` and
+   `fan_module` (`fan.so`), both under `bin/`, so downstream systems such as
+   OpenWrt can invoke the standard install target. Package recipes remain
+   free to assemble their final filesystem layout explicitly.
 2. **runtime** — stock base image (`ubuntu:22.04` / `alpine:3.20.10`) +
    the exact runtime `.so` packages that match `ldd fan`. `fan` binary
    installed to `/usr/local/bin/fan`, Lua modules to
