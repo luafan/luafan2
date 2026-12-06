@@ -106,11 +106,17 @@ project/
   ```
 
 * **Static files** (`webfile.lua`) — Content-Type from `mime.types`,
-  `Cache-Control: max-age=86400`, `ETag` from MD5(body), 304 on
-  `If-None-Match` match, gzip when the client sends `Accept-Encoding:
-  gzip`, `index.html` served automatically for directory requests,
-  otherwise an HTML listing. Path traversal (%2e%2e, %00, ..%2f) is
-  rejected with 400 before the file cache is consulted.
+  `Cache-Control: no-cache`, weak quoted content ETags and `Vary: Accept-Encoding`.
+  Source bytes are checked on every request, including validators; only gzip
+  output is retained (1,024 entries / 100 MiB by default). Identity bodies and
+  metadata rely on current filesystem reads, not application retention. Gzip
+  negotiation respects q=0; compression failure falls back only when identity
+  is acceptable, otherwise 406 is returned. HEAD returns representation headers
+  with no body, including the generated directory listing's length. `If-None-Match` supports weak
+  comparison, lists and wildcard. Directory requests use `index.html` or an
+  escaped listing. Traversal above webroot, encoded separators and NULs return
+  400; symlink policy is unchanged. Optional Luan cache-manager registration
+  provides gzip limits/clearing without deleting source files.
 
 * **`req.remote_addr` / `req.remoteip`** — Peer IP (see the luafan2
   patch to `httpd_lua`). Falls back to nil on a half-closed socket;

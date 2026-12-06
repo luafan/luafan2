@@ -1,344 +1,161 @@
--- webase/webfile.lua — static file serving with LRU caches, ETag, gzip.
---
--- Ported from webase v1 with three dependency swaps to run on luafan2:
---   lfs.attributes(path)              -> fan.posix.stat(path)
---   md5.new():update(b):digest()      -> fan.crypto.md5_binary(b)
---   zlib.compress(b, nil, nil, 31)    -> fan.zlib.gzip_compress(b)
---
--- Behaviour is otherwise identical to v1:
---  * up to 1024 file_info entries (100 KiB budget) and 1024 body/gzip
---    entries (~100 MiB budget each) via lru.new
---  * ETag = md5(body) raw bytes (16-byte binary; kept binary because
---    that is exactly what v1 stored on `file_info.etag`)
---  * `If-None-Match` header compared byte-for-byte (case sensitive
---    because ETags are opaque quoted-strings, not tokens)
---  * gzip body cached separately; Content-Encoding: gzip served when
---    the request advertises it
---  * `Cache-Control: max-age=86400` on served files
---  * directory listing with HTML-escaped filenames
---  * `index.html` (configurable via `config.directory_index`) picked
---    up automatically before falling back to a listing
---  * hardened path handling: %00 rejects, "/" inside decoded segment
---    rejects, ".." pops but never above webroot
---  * HEAD returns the same headers + empty body
-
-local fan       = require "fan"
-local lru       = require "lru"
+-- Static files rely on the OS page cache; only CPU-expensive gzip output is retained.
+-- Each request checks existence and reads current bytes, including conditional requests.
+local fan = require "fan"
+local lru = require "lru"
 local mimetypes = require "mimetypes"
-local config    = require "config"
-
-local posix  = fan.posix
-local crypto = fan.crypto
-local zlib   = fan.zlib
-
-local file_cache
-local body_cache
+local config = require "config"
+local posix, crypto, zlib = fan.posix, fan.crypto, fan.zlib
+local maximum, budget = 1024, 100 * 1024 * 1024
 local gzip_cache
 
-local function html_escape(str)
-    return str:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")
-              :gsub('"', "&quot;"):gsub("'", "&#39;")
-end
-
-local limits = {file_cache = 1024, body_cache = 1024, gzip_cache = 1024}
-local budgets = {file_cache = 1024 * 100, body_cache = 1024 * 100 * 1024, gzip_cache = 1024 * 100 * 1024}
-local function rebuild(id, old)
-    local cache = lru.new(math.max(1, limits[id]), budgets[id])
-    if old and limits[id] > 0 then
+local function rebuild(old)
+    local cache = lru.new(math.max(1, maximum), budget)
+    if old and maximum > 0 then
         local entries = {}
         for key, value in old:pairs() do entries[#entries + 1] = {key, value} end
         for i = #entries, 1, -1 do
             local entry = entries[i]
-            local bytes = id == "file_cache" and 100 or #entry[2]
-            if bytes <= budgets[id] then cache:set(entry[1], entry[2], bytes) end
+            if #entry[2].body <= budget then cache:set(entry[1], entry[2], #entry[2].body) end
         end
     end
     return cache
 end
-local function reset_cache()
-    file_cache = rebuild("file_cache")
-    body_cache = rebuild("body_cache")
-    gzip_cache = rebuild("gzip_cache")
-end
-
+local function reset_cache() gzip_cache = rebuild() end
 reset_cache()
-
--- Luan may register these caches; standalone webase remains independent.
 local ok_manager, manager = pcall(require, "cache_manager")
 if ok_manager then
-    local labels = {file_cache = "Static file metadata", body_cache = "Static file bodies", gzip_cache = "Static gzip bodies"}
-    local function register(id)
-        local function get() return id == "file_cache" and file_cache or id == "body_cache" and body_cache or gzip_cache end
-        local function replace(value)
-            if id == "file_cache" then file_cache = value
-            elseif id == "body_cache" then body_cache = value
-            else gzip_cache = value end
-        end
-        manager.register("webfile." .. id, {label = labels[id], default = 1024,
-            description = "Rebuilt from source files; disk files are not deleted."}, {
-            stats = function() local s = get():stats(); s.max_size = limits[id]; return s end,
-            clear = function() replace(rebuild(id)) end,
-            resize = function(value)
-                if value == limits[id] then return end
-                limits[id] = value
-                replace(rebuild(id, get()))
-            end,
-        })
-    end
-    register("file_cache"); register("body_cache"); register("gzip_cache")
+    manager.register("webfile.gzip_cache", {label = "Static gzip bodies", default = 1024,
+        description = "Compressed output only; source bytes are read on every request. Disk files are not deleted."}, {
+        stats = function() local stats = gzip_cache:stats(); stats.max_size = maximum; return stats end,
+        clear = reset_cache,
+        resize = function(value)
+            if value ~= maximum then maximum = value; gzip_cache = rebuild(gzip_cache) end
+        end,
+    })
 end
 
-local function split(str, pat)
-    local t = {}
-    if str then
-        local fpat = "(.-)" .. pat
-        local last_end = 1
-        local s, e, cap = str:find(fpat, 1)
-        while s do
-            if s ~= 1 or cap ~= "" then
-                table.insert(t, cap)
-            end
-            last_end = e + 1
-            s, e, cap = str:find(fpat, last_end)
-        end
-        if last_end <= #str then
-            cap = str:sub(last_end)
-            table.insert(t, cap)
-        end
-    end
-    return t
+local function html_escape(value)
+    return value:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")
+        :gsub('"', "&quot;"):gsub("'", "&#39;")
 end
-
-local function get_file_info(path)
-    local file_info = file_cache:get(path)
-
-    if not file_info then
-        file_info = {path = path}
-        -- v1 stored the whole `lfs.attributes` table on `file_info.attr`;
-        -- v2's fan.posix.stat is API-compatible (mode / size / mtime).
-        file_info.attr = posix.stat(path)
-        if limits.file_cache > 0 then file_cache:set(path, file_info, 100) end
+local function accepts_encoding(value, wanted)
+    if type(value) ~= "string" then return wanted == "identity" end
+    local wildcard
+    for part in value:lower():gmatch("[^,]+") do
+        local coding = part:match("^%s*([^;%s]+)")
+        local quality = tonumber(part:match(";%s*q%s*=%s*([%d.]+)")) or 1
+        if coding == wanted then return quality > 0 end
+        if coding == "*" then wildcard = quality > 0 end
     end
-
-    return file_info
+    -- Identity is acceptable by default unless explicitly excluded by *;q=0.
+    if wanted == "identity" then return wildcard ~= false end
+    return wildcard == true
 end
-
-local function get_file_body(file_info)
-    local path = file_info.path
-    local body = body_cache:get(path)
-    if not body and file_info.attr and file_info.attr.mode ~= "directory" then
-        local f = io.open(path, "rb")
-        if f then
-            body = f:read("*all")
-            f:close()
-
-            if limits.body_cache > 0 and #body <= budgets.body_cache then body_cache:set(path, body, #body) end
-            print("load body", file_info.path)
-        end
-    end
-
+local function read_body(path)
+    local file = io.open(path, "rb")
+    if not file then return nil end
+    local body = file:read("*a")
+    file:close()
     return body
 end
-
--- Return the gzip-compressed body for a file, or nil if compression is
--- unavailable / failed (caller should then serve the identity body
--- without the Content-Encoding header).
---
--- M16.4: robustness fix — the previous version dereferenced the gzip
--- result with `#gbody` unconditionally.  If gzip_compress returned nil
--- (fan.zlib compiled out, or the input somehow tripped the compressor),
--- we'd (a) crash on `#nil`, (b) serve an empty body, and (c) still
--- announce `Content-Encoding: gzip`, so the client would try to inflate
--- an empty stream.  The three failures now short-circuit into a plain
--- fallback path.
-local function get_file_gzip_body(file_info)
-    local path = file_info.path
-    local cached = gzip_cache:get(path)
-    if cached then return cached end
-
-    local body = get_file_body(file_info)
-    if not body then return nil end   -- source read failed
-
-    local gbody = zlib.gzip_compress(body)
-    if not gbody then return nil end  -- compressor unavailable / errored
-
-    if limits.gzip_cache > 0 and #gbody <= budgets.gzip_cache then gzip_cache:set(path, gbody, #gbody) end
-    return gbody
-end
-
-local function get_file_etag(file_info)
-    if not file_info.etag then
-        local body = get_file_body(file_info)
-        -- v1 stored the raw 16-byte MD5 digest and sent it verbatim as
-        -- the ETag header. That happened to work with libevent's evhttp
-        -- because evhttp doesn't validate header value bytes, but:
-        --   (a) evhttp_add_header now rejects 0x80+ bytes in modern
-        --       libevent (M14.C-a's C backend 500s on it);
-        --   (b) raw 16-byte strings can contain CR/LF, breaking the
-        --       header line boundary in any hand-rolled writer.
-        -- We store the lowercase-hex representation instead — same
-        -- collision characteristics as v1 (still MD5(body)), portable
-        -- across every HTTP backend, and 304 comparisons stay
-        -- byte-for-byte because the client sends back the exact string
-        -- it received.
-        file_info.etag = crypto.md5(body)
-        print("calc etag", file_info.path, file_info.etag)
+local function compressed(path, body, digest)
+    local entry = gzip_cache:get(path)
+    if entry and entry.digest == digest then return entry.body end
+    -- A mismatched digest is never served, even when size/mtime did not change.
+    gzip_cache:delete(path)
+    local ok, zipped = pcall(zlib.gzip_compress, body)
+    if not ok or type(zipped) ~= "string" then return nil end
+    if maximum > 0 and #zipped <= budget then
+        gzip_cache:set(path, {body = zipped, digest = digest}, #zipped)
     end
-
-    return file_info.etag
+    return zipped
 end
-
-local function is_within_webroot(path, webroot)
-    if path:sub(1, #webroot) ~= webroot then
-        return false
+local function matches_etag(value, etag)
+    if type(value) ~= "string" then return false end
+    for candidate in value:gmatch("[^,]+") do
+        candidate = candidate:match("^%s*(.-)%s*$")
+        if candidate == "*" or candidate:gsub("^W/", "") == etag:gsub("^W/", "") then return true end
     end
-    local next_char = path:sub(#webroot + 1, #webroot + 1)
-    return next_char == "" or next_char == "/"
+    return false
 end
-
-local function url_decode(str)
-    return str:gsub("%%(%x%x)", function(hex)
-        return string.char(tonumber(hex, 16))
-    end)
-end
-
 local function web(req, resp)
-    local parts = split(req.path, "/")
-    local list = {config.webroot}
-    for i, v in ipairs(parts) do
-        local decoded = url_decode(v)
-        -- Reject null-byte injection and embedded slashes (they'd break
-        -- the "each `parts` element is one path segment" invariant).
-        if decoded:find("\0") then
-            return resp:reply(400, "Invalid Request", "")
-        end
-        if decoded:find("/") then
+    local parts = {config.webroot}
+    for segment in req.path:gmatch("[^/]+") do
+        local decoded = segment:gsub("%%(%x%x)", function(hex) return string.char(tonumber(hex, 16)) end)
+        if decoded:find("\0", 1, true) or decoded:find("/", 1, true) then
             return resp:reply(400, "Invalid Request", "")
         end
         if decoded == ".." then
-            if #(list) > 1 then
-                table.remove(list)
-            else
-                return resp:reply(400, "Invalid Request", "")
-            end
-        elseif decoded == "." then
-            -- skip
-        elseif #(decoded) > 0 then
-            table.insert(list, decoded)
-        end
+            if #parts == 1 then return resp:reply(400, "Invalid Request", "") end
+            table.remove(parts)
+        elseif decoded ~= "." then parts[#parts + 1] = decoded end
     end
-
-    local path = table.concat(list, "/")
-
-    if not is_within_webroot(path, config.webroot) then
-        return resp:reply(403, "Forbidden", "")
+    local path = table.concat(parts, "/")
+    local attr = posix.stat(path)
+    if not attr then
+        gzip_cache:delete(path)
+        return resp:reply(404, "Not Found", "Not Found")
     end
-
-    local file_info = get_file_info(path)
-    local if_none_match = req.headers["If-None-Match"]
-    if file_info and file_info.attr and file_info.attr.mode ~= "directory" and if_none_match then
-        local etag = get_file_etag(file_info)
-        if etag == if_none_match then
-            local ext = path:match("([^.]+)$")
-            if mimetypes[ext] then
-                resp:addheader("Content-Type", mimetypes[ext])
+    if attr.mode == "directory" then
+        local index = path .. "/" .. (config.directory_index or "index.html")
+        local index_attr = posix.stat(index)
+        if index_attr and index_attr.mode == "file" then path, attr = index, index_attr
+        else
+            gzip_cache:delete(index)
+            local headers = req.headers or {}
+            if not accepts_encoding(headers["Accept-Encoding"] or headers["accept-encoding"], "identity") then
+                return resp:reply(406, "Not Acceptable", "")
             end
-
-            return resp:reply(304, "Not Modified", "")
-        end
-    end
-
-    if file_info.attr then
-        if file_info.attr.mode == "directory" then
-            -- 先尝试 index page
-            local index_name = config.directory_index or "index.html"
-            local index_path = path .. "/" .. index_name
-            local index_info = get_file_info(index_path)
-            if index_info and index_info.attr and index_info.attr.mode == "file" then
-                path = index_path
-                file_info = index_info
-                -- fall through 到下面的文件 serve 逻辑
-            else
-                -- list directory
-                resp:addheader("Content-Type", "text/html; charset=utf-8")
-                resp:reply_start(200, "OK")
-
-                list[1] = ""
-                local parentpath = table.concat(list, "/")
-
-                local entries = posix.readdir(path) or {}
-                for _, name in ipairs(entries) do
-                    if string.sub(name, 1, 1) ~= "." then
-                        local f = path .. "/" .. name
-                        local item_info = get_file_info(f)
-                        local safe_name = html_escape(name)
-                        local safe_href = html_escape(parentpath .. "/" .. name)
-
-                        if item_info.attr and item_info.attr.mode == "directory" then
-                            resp:reply_chunk(
-                                string.format([[<a href="%s">[%s]</a><br/>]], safe_href, safe_name)
-                            )
-                        else
-                            resp:reply_chunk(
-                                string.format([[<a href="%s">%s</a><br/>]], safe_href, safe_name)
-                            )
-                        end
-                    end
-                end
-
-                return resp:reply_end()
-            end
-        end
-
-        -- serve file (regular file or resolved index.html)
-        if file_info.attr.mode ~= "directory" then
-            local body = get_file_body(file_info)
-            if body then
-                local ext = path:match("([^.]+)$")
-                if mimetypes[ext] then
-                    resp:addheader("Content-Type", mimetypes[ext])
-                end
-
-                local accept = req.headers["Accept-Encoding"]
-                if accept and type(accept) == "string" and string.find(accept, "gzip") then
-                    -- M16.4: only switch to the gzip body + advertise the
-                    -- encoding when compression actually succeeded.  If
-                    -- get_file_gzip_body returns nil we keep the identity
-                    -- body and omit the header — a valid, spec-compliant
-                    -- response.  Content-Length is set below off `body`,
-                    -- so the client sees consistent framing either way.
-                    local gbody = get_file_gzip_body(file_info)
-                    if gbody then
-                        body = gbody
-                        resp:addheader("Content-Encoding", "gzip")
-                    end
-                end
-
-                resp:addheader("Cache-Control", "max-age=86400")
-                resp:addheader("ETag", get_file_etag(file_info))
-                resp:addheader("Content-Length", #(body))
-                if req.method == "HEAD" then
-                    return resp:reply(200, "OK", "")
-                else
-                    return resp:reply(200, "OK", body)
+            resp:addheader("Content-Type", "text/html; charset=utf-8")
+            resp:addheader("Vary", "Accept-Encoding")
+            resp:addheader("Cache-Control", "no-cache")
+            local listing = {}
+            local relative = path:sub(#config.webroot + 1)
+            for _, name in ipairs(posix.readdir(path) or {}) do
+                if name:sub(1, 1) ~= "." then
+                    local item = posix.stat(path .. "/" .. name)
+                    local label = html_escape(name)
+                    if item and item.mode == "directory" then label = "[" .. label .. "]" end
+                    -- Encode the filename as one URL component, not executable markup.
+                    local href = relative .. "/" .. name:gsub("[^%w%-%._~]", function(char)
+                        return string.format("%%%02X", char:byte())
+                    end)
+                    listing[#listing + 1] = string.format('<a href="%s">%s</a><br/>', html_escape(href), label)
                 end
             end
+            local body = table.concat(listing)
+            resp:addheader("Content-Length", #body)
+            return resp:reply(200, "OK", req.method == "HEAD" and "" or body)
         end
     end
-
-    return resp:reply(404, "Not Found", "Not Found")
+    if attr.mode ~= "file" then return resp:reply(404, "Not Found", "Not Found") end
+    local body = read_body(path)
+    if not body then
+        gzip_cache:delete(path)
+        return resp:reply(404, "Not Found", "Not Found")
+    end
+    local digest = crypto.md5(body)
+    -- Weak validators can identify equivalent identity/gzip representations.
+    local etag = 'W/"' .. digest .. '"'
+    local headers = req.headers or {}
+    local ext = path:match("%.([^%.]+)$")
+    if ext and mimetypes[ext] then resp:addheader("Content-Type", mimetypes[ext]) end
+    resp:addheader("Vary", "Accept-Encoding")
+    -- Revalidate all URLs against current source bytes.
+    resp:addheader("Cache-Control", "no-cache")
+    resp:addheader("ETag", etag)
+    local encoding = headers["Accept-Encoding"] or headers["accept-encoding"]
+    local gzip_ok, identity_ok = accepts_encoding(encoding, "gzip"), accepts_encoding(encoding, "identity")
+    if not gzip_ok and not identity_ok then return resp:reply(406, "Not Acceptable", "") end
+    if matches_etag(headers["If-None-Match"] or headers["if-none-match"], etag) then
+        return resp:reply(304, "Not Modified", "")
+    end
+    if gzip_ok then
+        local zipped = compressed(path, body, digest)
+        if zipped then body = zipped; resp:addheader("Content-Encoding", "gzip")
+        elseif not identity_ok then return resp:reply(406, "Not Acceptable", "") end
+    end
+    resp:addheader("Content-Length", #body)
+    return resp:reply(200, "OK", req.method == "HEAD" and "" or body)
 end
-
-local function stats()
-    return {
-        file_cache = file_cache:stats(),
-        body_cache = body_cache:stats(),
-        gzip_cache = gzip_cache:stats(),
-    }
-end
-
-return {
-    web = web,
-    reset_cache = reset_cache,
-    stats = stats,
-}
+return {web = web, reset_cache = reset_cache, stats = function() return {gzip_cache = gzip_cache:stats()} end}

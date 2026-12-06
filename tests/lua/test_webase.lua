@@ -300,9 +300,9 @@ fan.spawn(function()
       T.truthy(#r.body > 0)
     end)
 
-    s:test("Cache-Control: max-age=86400 present", function()
+    s:test("Cache-Control: no-cache present", function()
       local r = assert(tcp_request("GET", "/hello.js"))
-      T.eq(r.headers["cache-control"], "max-age=86400")
+      T.eq(r.headers["cache-control"], "no-cache")
     end)
 
     s:test("ETag header round-trips as 304 Not Modified", function()
