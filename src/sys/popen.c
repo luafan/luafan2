@@ -22,6 +22,7 @@
  *     only valid on pty processes.
  */
 /* _GNU_SOURCE is set project-wide via CMake; not redefined here. */
+#ifndef FAN_POPEN_STARTUP_TEST
 #include "popen.h"
 #include "../platform.h"
 #include "../runtime/loop.h"
@@ -29,11 +30,13 @@
 
 #include <lauxlib.h>
 #include <event2/event.h>
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,6 +56,7 @@
 #  include <util.h>
 #endif
 
+#ifndef FAN_POPEN_STARTUP_TEST
 #define POPEN_MT       "fan.popen"
 #define POPEN_READ_BUF 4096
 
@@ -128,28 +132,215 @@ static void set_cloexec(int fd) {
     if (fl >= 0) fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
 }
 
+#endif /* !FAN_POPEN_STARTUP_TEST */
+
 /* PTY setup is a tiny pre-exec handshake, not an exec-success protocol.
- * Bound the wait even across EINTR; a stopped child must not hang spawn. */
+ * Bound the wait even across EINTR; consume already-ready data at the deadline. */
 static int wait_pty_ready(int fd) {
     struct timespec start, now;
+    int deadline_interrupted = 0;
     if (clock_gettime(CLOCK_MONOTONIC, &start) < 0) return errno;
     for (;;) {
         if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) return errno;
         long elapsed = (now.tv_sec - start.tv_sec) * 1000L
                      + (now.tv_nsec - start.tv_nsec) / 1000000L;
-        if (elapsed >= 1000) return ETIMEDOUT;
         struct pollfd ready = {fd, POLLIN, 0};
-        int rc = poll(&ready, 1, (int)(1000 - elapsed));
-        if (rc < 0) { if (errno == EINTR) continue; return errno; }
-        if (rc == 0) return ETIMEDOUT;
-        int child_error = 0;
-        ssize_t n = read(fd, &child_error, sizeof(child_error));
-        if (n < 0 && errno == EINTR) continue;
-        if (n != (ssize_t)sizeof(child_error)) return n < 0 ? errno : EIO;
-        return child_error;
+        int rc = poll(&ready, 1, elapsed >= 1000 ? 0 : (int)(1000 - elapsed));
+        if (rc < 0 && errno != EINTR) return errno;
+        if (rc == 0) {
+            if (elapsed >= 1000) return ETIMEDOUT;
+            continue; /* Recheck queued data after a timed wait/scheduling delay. */
+        }
+        if (rc > 0) {
+            int child_error = 0;
+            ssize_t n = read(fd, &child_error, sizeof(child_error));
+            if (n == (ssize_t)sizeof(child_error)) return child_error;
+            if (n >= 0 || errno != EINTR) return n < 0 ? errno : EIO;
+        }
+        /* One final readiness retry after a deadline EINTR, not an
+         * unbounded spin under a continuous stream of signals. */
+        if (elapsed >= 1000 && deadline_interrupted++) return ETIMEDOUT;
     }
 }
 
+/* Deferred startup cleanup is independent of libevent and Lua. A worker may
+ * outlive the event loop, but it owns only a waitable child PID and scalars. */
+typedef struct startup_cleanup_job {
+    pid_t pid;
+    int group_verified;
+    int leader_signaled;
+    int group_signaled;
+    struct startup_cleanup_job *next;
+} startup_cleanup_job_t;
+
+#ifndef FAN_POPEN_STARTUP_TEST
+static pthread_mutex_t startup_reaper_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t startup_reaper_cond = PTHREAD_COND_INITIALIZER;
+static pthread_once_t startup_reaper_once = PTHREAD_ONCE_INIT;
+static startup_cleanup_job_t *startup_reaper_head;
+static startup_cleanup_job_t *startup_reaper_tail;
+static int startup_reaper_ready;
+static void *startup_reaper_main(void *unused);
+
+static void startup_reaper_start(void) {
+    pthread_t thread;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) return;
+    int rc = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (rc == 0) rc = pthread_create(&thread, &attr, startup_reaper_main, NULL);
+    pthread_attr_destroy(&attr);
+    if (rc == 0) startup_reaper_ready = 1;
+}
+
+static int startup_reaper_ensure(void) {
+    if (pthread_once(&startup_reaper_once, startup_reaper_start) != 0) return -1;
+    return startup_reaper_ready ? 0 : -1;
+}
+#else
+/* Fixture captures queue handoffs; real deferred cleanup is tested by calling
+ * startup_reaper_cleanup() directly with a real child. */
+static startup_cleanup_job_t *startup_reaper_head;
+static startup_cleanup_job_t *startup_reaper_tail;
+static int startup_reaper_ensure(void) { return 0; }
+#endif
+
+static void startup_reaper_submit(startup_cleanup_job_t *job) {
+    if (!job) return;
+    job->next = NULL;
+#ifdef FAN_POPEN_STARTUP_TEST
+    if (startup_reaper_tail) startup_reaper_tail->next = job;
+    else startup_reaper_head = job;
+    startup_reaper_tail = job;
+#else
+    pthread_mutex_lock(&startup_reaper_mutex);
+    if (startup_reaper_tail) startup_reaper_tail->next = job;
+    else startup_reaper_head = job;
+    startup_reaper_tail = job;
+    pthread_cond_signal(&startup_reaper_cond);
+    pthread_mutex_unlock(&startup_reaper_mutex);
+#endif
+}
+
+/* WNOWAIT keeps the direct child's PID reserved until our final waitpid.
+ * External SIGCHLD reapers must not consume children spawned by this module. */
+static int startup_child_status(pid_t pid, int nohang, siginfo_t *info) {
+    int rc;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        memset(info, 0, sizeof(*info));
+        rc = waitid(P_PID, (id_t)pid, info,
+                    WEXITED | WNOWAIT | (nohang ? WNOHANG : 0));
+        if (rc == 0 || errno != EINTR) return rc;
+    }
+    return -1;
+}
+
+static int establish_child_group(pid_t pid, int *group_owned) {
+    if (setpgid(pid, pid) == 0) { *group_owned = 1; return 0; }
+    int save = errno;
+    pid_t group = getpgid(pid);
+    if (group == pid) { *group_owned = 1; return 0; }
+    int group_error = errno;
+    /* Some platforms cannot query an exited leader's group. Accept only a
+     * confirmed exited child, but never expose an unverified group target. */
+    siginfo_t info;
+    if (group < 0 && group_error == ESRCH &&
+            startup_child_status(pid, 1, &info) == 0 && info.si_pid == pid) {
+        *group_owned = 0;
+        return 0;
+    }
+    *group_owned = 0;
+    return save;
+}
+
+static void startup_signal_owned(startup_cleanup_job_t *job, const siginfo_t *info) {
+    /* The module is the exclusive reaper. A waitable live child or zombie
+     * reserves its PID; never call this after a failed ownership query. */
+    if (!job->group_signaled && job->pid != getpgrp() &&
+            (job->group_verified || getpgid(job->pid) == job->pid)) {
+        job->group_verified = 1;
+        if (kill(-job->pid, SIGKILL) == 0 || errno == ESRCH) job->group_signaled = 1;
+    }
+    if (info->si_pid == 0 && !job->leader_signaled) {
+        siginfo_t current;
+        if (startup_child_status(job->pid, 1, &current) < 0 || current.si_pid == job->pid) return;
+        if (kill(job->pid, SIGKILL) == 0 || errno == ESRCH) job->leader_signaled = 1;
+    }
+}
+
+/* One nonblocking worker step. Return zero to retry at the queue tail. */
+static int startup_reaper_cleanup(startup_cleanup_job_t *job) {
+    siginfo_t info;
+    if (startup_child_status(job->pid, 1, &info) < 0) {
+        if (errno != ECHILD) return 0;
+        free(job);
+        return 1;
+    }
+    startup_signal_owned(job, &info);
+    if (info.si_pid != job->pid) return 0;
+    pid_t rc = waitpid(job->pid, NULL, WNOHANG);
+    if (rc == job->pid || (rc < 0 && errno == ECHILD)) {
+        free(job);
+        return 1;
+    }
+    return 0;
+}
+
+#ifndef FAN_POPEN_STARTUP_TEST
+static void *startup_reaper_main(void *unused) {
+    (void)unused;
+    for (;;) {
+        pthread_mutex_lock(&startup_reaper_mutex);
+        while (!startup_reaper_head)
+            pthread_cond_wait(&startup_reaper_cond, &startup_reaper_mutex);
+        startup_cleanup_job_t *job = startup_reaper_head;
+        startup_reaper_head = job->next;
+        if (!startup_reaper_head) startup_reaper_tail = NULL;
+        pthread_mutex_unlock(&startup_reaper_mutex);
+        if (!startup_reaper_cleanup(job)) startup_reaper_submit(job);
+        usleep(1000); /* Rotate pending children instead of monopolizing the worker. */
+    }
+    return NULL;
+}
+#endif
+
+/* This routine is bounded for the event-loop caller. If confirmation or reaping
+ * does not finish, transfer the preallocated job to the process-local worker. */
+static void cleanup_startup_child(startup_cleanup_job_t *job, pid_t pid,
+                                  int group_verified) {
+    if (!job || pid <= 1) { free(job); return; }
+    job->pid = pid;
+    job->group_verified = group_verified;
+    siginfo_t info;
+    if (startup_child_status(pid, 1, &info) < 0) {
+        if (errno == ECHILD) free(job);
+        else startup_reaper_submit(job);
+        return;
+    }
+    /* A live waitable child or an unreaped zombie reserves this PID. */
+    startup_signal_owned(job, &info);
+    int exited = info.si_pid == pid;
+    for (int attempt = 0; !exited && attempt < 100; attempt++) {
+        if (startup_child_status(pid, 1, &info) < 0) {
+            if (errno == ECHILD) free(job);
+            else startup_reaper_submit(job);
+            return;
+        }
+        exited = info.si_pid == pid;
+        if (!exited) usleep(1000);
+    }
+    if (!exited) { startup_reaper_submit(job); return; }
+
+    startup_signal_owned(job, &info);
+    for (int attempt = 0; attempt < 100; attempt++) {
+        pid_t rc = waitpid(pid, NULL, WNOHANG);
+        if (rc == pid || (rc < 0 && errno == ECHILD)) { free(job); return; }
+        if (rc < 0 && errno != EINTR) { startup_reaper_submit(job); return; }
+        if (rc == 0) usleep(1000);
+    }
+    startup_reaper_submit(job);
+}
+
+#ifndef FAN_POPEN_STARTUP_TEST
 static void close_inherited_fds(void) {
 #if defined(__linux__) && defined(SYS_close_range)
     if (syscall(SYS_close_range, 3u, UINT_MAX, 0u) == 0) return;
@@ -531,6 +722,25 @@ static int l_spawn(lua_State *L) {
         }                                                               /* LCOV_EXCL_STOP */
     }
 
+    /* Start the process-local reaper and reserve a handoff record before fork.
+     * Starting a thread after fork would be unsafe in this multithreaded runtime. */
+    startup_cleanup_job_t *cleanup_job = (startup_cleanup_job_t *)calloc(1, sizeof(*cleanup_job));
+    if (!cleanup_job || startup_reaper_ensure() < 0) {
+        free(cleanup_job);
+        if (want_pty) {
+            close(pty_master); close(pty_slave);
+            close(p_ready[0]); close(p_ready[1]);
+        } else {
+            close(p_in[0]); close(p_in[1]);
+            close(p_out[0]); close(p_out[1]);
+            if (capture_stderr) { close(p_err[0]); close(p_err[1]); }
+        }
+        free(argv); free(argv_strdup); free_owned_envp(envp);
+        lua_pushnil(L);
+        lua_pushliteral(L, "popen cleanup worker unavailable");
+        return 2;
+    }
+
     /* --- fork ------------------------------------------------------- */
     pid_t pid = fork();
     if (pid < 0) {                                                      /* LCOV_EXCL_START */
@@ -545,6 +755,7 @@ static int l_spawn(lua_State *L) {
             if (capture_stderr) { close(p_err[0]); close(p_err[1]); }
         }
         free(argv); free(argv_strdup); free_owned_envp(envp);
+        free(cleanup_job);
         lua_pushnil(L);
         lua_pushfstring(L, "fork: %s", strerror(save));
         return 2;
@@ -613,24 +824,20 @@ static int l_spawn(lua_State *L) {
         close(p_ready[0]);
         close(pty_slave);
     } else {
-        if (process_group && setpgid(pid, pid) < 0) {
-            int save = errno;
-            /* The child may already have grouped and exec'd (or exited).
-             * errno varies by OS; accept only the verified owned group. */
-            if (getpgid(pid) != pid) startup_error = save;
-        }
+        if (process_group) startup_error = establish_child_group(pid, &process_group);
         close(p_in[0]);
         close(p_out[1]);
         if (capture_stderr) close(p_err[1]);
     }
 
+    int group_verified = process_group || (want_pty && startup_error == 0);
     free(argv); free(argv_strdup); free_owned_envp(envp);
     if (startup_error) {
+        /* Kill before closing the PTY: close may deliver SIGHUP and make
+         * the leader disappear before its owned group can be verified. */
+        cleanup_startup_child(cleanup_job, pid, group_verified && !want_pty);
         if (want_pty) close(pty_master);
         else { close(p_in[1]); close(p_out[0]); if (capture_stderr) close(p_err[0]); }
-        /* No handle escapes with an unconfirmed group/session. */
-        kill(pid, SIGKILL);
-        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
         lua_pushnil(L);
         lua_pushfstring(L, "popen setup: %s", strerror(startup_error));
         return 2;
@@ -641,11 +848,12 @@ static int l_spawn(lua_State *L) {
     *slot = NULL;
     popen_t *p = (popen_t *)calloc(1, sizeof(popen_t));
     if (!p) {                                                           /* LCOV_EXCL_START */
+        cleanup_startup_child(cleanup_job, pid, group_verified);
         if (want_pty) close(pty_master);
         else { close(p_in[1]); close(p_out[0]); if (capture_stderr) close(p_err[0]); }
-        kill(pid, SIGKILL); waitpid(pid, NULL, 0);
         return luaL_error(L, "out of memory");
     }                                                                   /* LCOV_EXCL_STOP */
+    free(cleanup_job);
     *slot = p;
     p->pid = pid;
     p->process_group = process_group;
@@ -927,3 +1135,4 @@ void fan_popen_clear_lua_state(void) {
      * on a torn-down lua_State. */
     g_popen_L = NULL;
 }
+#endif /* !FAN_POPEN_STARTUP_TEST */

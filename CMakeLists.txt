@@ -351,4 +351,13 @@ if(LUAFAN2_TESTING)
     set_target_properties(run_c_tests PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
     add_test(NAME c_unit COMMAND run_c_tests)
+
+    # Standalone startup/cleanup regression tests need no Lua or libevent and
+    # remain a normal build + CTest target on the supported Unix platforms.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+        add_executable(popen_startup_test tests/fixtures/popen_startup_test.c)
+        target_link_libraries(popen_startup_test PRIVATE Threads::Threads)
+        add_test(NAME popen_startup COMMAND popen_startup_test)
+        set_tests_properties(popen_startup PROPERTIES TIMEOUT 15)
+    endif()
 endif()

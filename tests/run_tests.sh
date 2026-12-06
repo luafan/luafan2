@@ -107,6 +107,9 @@ case "$MODE" in
             echo "=== C unit tests ==="
             "$BUILD/run_c_tests"
             echo
+            echo "=== popen startup regression tests ==="
+            timeout --kill-after=5s 15s "$BUILD/popen_startup_test"
+            echo
             echo "=== Lua tests (via ./fan) ==="
             export LUA_PATH="/work/lua/?.lua;/work/lua/?/init.lua;/work/tests/lua/framework/?.lua;/work/tests/lua/?.lua;;"
             LUA_RC=0
@@ -178,6 +181,9 @@ case "$MODE" in
             echo "=== C unit tests (ASan) ==="
             ASAN_OPTIONS="detect_leaks=1" "$BUILD/run_c_tests"
             echo
+            echo "=== popen startup regression tests (ASan) ==="
+            ASAN_OPTIONS="detect_leaks=1" timeout --kill-after=5s 15s "$BUILD/popen_startup_test"
+            echo
             echo "=== Lua tests (via ./fan under ASan) ==="
             export LUA_PATH="/work/lua/?.lua;/work/lua/?/init.lua;/work/tests/lua/framework/?.lua;/work/tests/lua/?.lua;;"
             LUA_RC=0
@@ -226,6 +232,9 @@ case "$MODE" in
             echo
             echo '=== C unit tests (coverage) ==='
             \"\$BUILD/run_c_tests\"
+            echo
+            echo '=== popen startup regression tests (coverage) ==='
+            timeout --kill-after=5s 15s \"\$BUILD/popen_startup_test\"
             echo
             echo '=== Lua tests (via ./fan with luacov) ==='
             export LUA_PATH='/work/lua/?.lua;/work/lua/?/init.lua;/work/tests/lua/framework/?.lua;/work/tests/lua/?.lua;;'

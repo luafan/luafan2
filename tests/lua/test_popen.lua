@@ -580,4 +580,22 @@ s:test("PTY plus process_group owns a group and controlling terminal", function(
   end)
 end)
 
+s:test("grouped fast-exit commands retain their exit status", function()
+  with_loop(function()
+    local host_group = fan.posix.getpgid(0)
+    for _, pty in ipairs({false, true}) do
+      for _ = 1, 32 do
+        local p = assert(popen.spawn{
+          command = {"/bin/sh", "-c", "exit 42"}, process_group = true, pty = pty,
+        })
+        local _, _, code, why = drain(p)
+        T.eq(code, 42)
+        T.eq(why, "exit")
+        p:close()
+        T.eq(fan.posix.getpgid(0), host_group)
+      end
+    end
+  end)
+end)
+
 os.exit(T.run(s))
