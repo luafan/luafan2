@@ -11,6 +11,10 @@ static struct evdns_base *g_dnsbase = NULL;
 static int g_running = 0;
 static int g_break_requested = 0;
 
+struct event_base *fan_loop_existing_base(void) {
+    return g_main_base;
+}
+
 struct event_base *fan_loop_base(void) {
     if (FAN_UNLIKELY(g_main_base == NULL)) {
         g_main_base = event_base_new();

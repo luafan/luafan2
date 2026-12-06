@@ -245,6 +245,29 @@ static int memory_stats_proc_kb(const char *line, const char *key, uint64_t *byt
 }
 #endif
 
+/* Read existing main-base counters only; never create a base for diagnostics. */
+static int l_event_stats(lua_State *L) {
+    struct event_base *base = fan_loop_existing_base();
+    lua_createtable(L, 0, 7);
+    lua_pushliteral(L, "main_event_base");
+    lua_setfield(L, -2, "scope");
+    lua_pushboolean(L, base != NULL);
+    lua_setfield(L, -2, "base_initialized");
+    lua_pushboolean(L, fan_loop_is_running());
+    lua_setfield(L, -2, "loop_running");
+#if defined(EVENT_BASE_COUNT_ADDED) && defined(EVENT_BASE_COUNT_ACTIVE) && defined(EVENT_BASE_COUNT_VIRTUAL)
+    if (base != NULL) {
+        lua_pushinteger(L, event_base_get_num_events(base, EVENT_BASE_COUNT_ADDED));
+        lua_setfield(L, -2, "added");
+        lua_pushinteger(L, event_base_get_num_events(base, EVENT_BASE_COUNT_ACTIVE));
+        lua_setfield(L, -2, "active");
+        lua_pushinteger(L, event_base_get_num_events(base, EVENT_BASE_COUNT_VIRTUAL));
+        lua_setfield(L, -2, "virtual");
+    }
+#endif
+    return 1;
+}
+
 static int l_memory_stats(lua_State *L) {
     lua_createtable(L, 0, 16);
 
@@ -495,6 +518,7 @@ static const luaL_Reg fan2lib[] = {
     {"close",          l_close},
     {"getdtablesize",  l_getdtablesize},
     {"memory_stats",   l_memory_stats},
+    {"event_stats",    l_event_stats},
     {NULL, NULL},
 };
 

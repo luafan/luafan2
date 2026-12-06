@@ -11,6 +11,9 @@
 #include <event2/event.h>
 #include <event2/dns.h>
 
+/* Return the existing main base without allocating; call on the loop owner thread. */
+struct event_base *fan_loop_existing_base(void);
+
 /* Lazily create (once) and return the main event base. NULL on failure. */
 struct event_base *fan_loop_base(void);
 
