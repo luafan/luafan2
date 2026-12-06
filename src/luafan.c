@@ -31,6 +31,7 @@
 #include "codec/json.h"
 #if FAN_WITH_SQLITE3
 #include "db/db_sqlite3.h"
+#include <sqlite3.h>
 #endif
 #if FAN_WITH_MARIADB
 #include "db/db_mariadb.h"
@@ -44,6 +45,7 @@
 #include <lauxlib.h>
 #include <lualib.h>
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,6 +54,21 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <signal.h>
+#include <stdio.h>
+
+#if defined(FAN_PLATFORM_MACOS)
+#include <mach/mach.h>
+#include <mach/task_info.h>
+#include <malloc/malloc.h>
+#elif defined(FAN_PLATFORM_LINUX)
+#if defined(__GLIBC__)
+#include <features.h>
+#if __GLIBC_PREREQ(2, 33)
+#include <malloc.h>
+#define FAN_HAVE_GLIBC_MALLINFO2 1
+#endif
+#endif
+#endif
 
 #define FAN2_VERSION "2.0.0-dev"
 
@@ -212,6 +229,117 @@ static int l_sanitize_utf8(lua_State *L) {
     return 1;
 }
 
+static void memory_stats_set_bytes(lua_State *L, const char *name, uint64_t value) {
+    lua_pushnumber(L, (lua_Number)value);
+    lua_setfield(L, -2, name);
+}
+
+#if defined(FAN_PLATFORM_LINUX)
+static int memory_stats_proc_kb(const char *line, const char *key, uint64_t *bytes) {
+    size_t key_len = strlen(key);
+    unsigned long long kb = 0;
+    if (strncmp(line, key, key_len) != 0 || line[key_len] != ':') return 0;
+    if (sscanf(line + key_len + 1, "%llu kB", &kb) != 1) return 0;
+    *bytes = (uint64_t)kb * UINT64_C(1024);
+    return 1;
+}
+#endif
+
+static int l_memory_stats(lua_State *L) {
+    lua_createtable(L, 0, 16);
+
+#if defined(FAN_PLATFORM_MACOS)
+    lua_pushliteral(L, "macos");
+    lua_setfield(L, -2, "platform");
+
+    task_vm_info_data_t vm_info = {0};
+    mach_msg_type_number_t vm_count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO,
+                  (task_info_t)&vm_info, &vm_count) == KERN_SUCCESS) {
+        /* Older kernels may return a shorter TASK_VM_INFO revision. */
+        size_t returned_bytes = (size_t)vm_count * sizeof(integer_t);
+        if (returned_bytes >= offsetof(task_vm_info_data_t, resident_size) + sizeof(vm_info.resident_size))
+            memory_stats_set_bytes(L, "rss_bytes", (uint64_t)vm_info.resident_size);
+        if (returned_bytes >= offsetof(task_vm_info_data_t, phys_footprint) + sizeof(vm_info.phys_footprint))
+            memory_stats_set_bytes(L, "physical_footprint_bytes", (uint64_t)vm_info.phys_footprint);
+    }
+
+    malloc_statistics_t malloc_stats;
+    malloc_zone_t *zone = malloc_default_zone();
+    if (zone != NULL) {
+        malloc_zone_statistics(zone, &malloc_stats);
+        memory_stats_set_bytes(L, "malloc_in_use_bytes", (uint64_t)malloc_stats.size_in_use);
+        memory_stats_set_bytes(L, "malloc_reserved_bytes", (uint64_t)malloc_stats.size_allocated);
+        lua_pushliteral(L, "malloc_zone_statistics");
+    } else {
+        lua_pushliteral(L, "unavailable");
+    }
+    lua_setfield(L, -2, "allocator_source");
+#elif defined(FAN_PLATFORM_LINUX)
+    lua_pushliteral(L, "linux");
+    lua_setfield(L, -2, "platform");
+
+    FILE *status = fopen("/proc/self/status", "r");
+    if (status != NULL) {
+        char line[256];
+        uint64_t value;
+        while (fgets(line, sizeof(line), status) != NULL) {
+            if (memory_stats_proc_kb(line, "VmRSS", &value))
+                memory_stats_set_bytes(L, "rss_bytes", value);
+            else if (memory_stats_proc_kb(line, "RssAnon", &value))
+                memory_stats_set_bytes(L, "anonymous_rss_bytes", value);
+            else if (memory_stats_proc_kb(line, "RssFile", &value))
+                memory_stats_set_bytes(L, "file_rss_bytes", value);
+            else if (memory_stats_proc_kb(line, "RssShmem", &value))
+                memory_stats_set_bytes(L, "shared_rss_bytes", value);
+            else if (memory_stats_proc_kb(line, "VmSwap", &value))
+                memory_stats_set_bytes(L, "swap_bytes", value);
+            else if (memory_stats_proc_kb(line, "VmHWM", &value))
+                memory_stats_set_bytes(L, "peak_rss_bytes", value);
+        }
+        fclose(status);
+    }
+
+#if defined(FAN_HAVE_GLIBC_MALLINFO2)
+    {
+        struct mallinfo2 info = mallinfo2();
+        memory_stats_set_bytes(L, "malloc_in_use_bytes",
+            (uint64_t)info.uordblks + (uint64_t)info.hblkhd);
+        memory_stats_set_bytes(L, "malloc_reserved_bytes",
+            (uint64_t)info.arena + (uint64_t)info.hblkhd);
+        lua_pushliteral(L, "glibc.mallinfo2");
+    }
+#else
+    lua_pushliteral(L, "unavailable");
+#endif
+    lua_setfield(L, -2, "allocator_source");
+#else
+    lua_pushliteral(L, "unknown");
+    lua_setfield(L, -2, "platform");
+    lua_pushliteral(L, "unavailable");
+    lua_setfield(L, -2, "allocator_source");
+#endif
+
+#if LUA_VERSION_NUM >= 502
+    int gc_kb = lua_gc(L, LUA_GCCOUNT, 0);
+    int gc_bytes = lua_gc(L, LUA_GCCOUNTB, 0);
+    if (gc_kb >= 0 && gc_bytes >= 0) {
+        memory_stats_set_bytes(L, "lua_gc_bytes",
+            (uint64_t)gc_kb * UINT64_C(1024) + (uint64_t)gc_bytes);
+    }
+#elif LUA_VERSION_NUM == 501
+    {
+        int gc_kb = lua_gc(L, LUA_GCCOUNT, 0);
+        if (gc_kb >= 0)
+            memory_stats_set_bytes(L, "lua_gc_bytes", (uint64_t)gc_kb * UINT64_C(1024));
+    }
+#endif
+#if FAN_WITH_SQLITE3
+    memory_stats_set_bytes(L, "sqlite_allocated_bytes", (uint64_t)sqlite3_memory_used());
+#endif
+    return 1;
+}
+
 /* ---- runtime: loop / loopbreak / spawn ------------------------------------ */
 
 /* fan.spawn is declared below; fan.loop(callback, ...) uses the same
@@ -366,6 +494,7 @@ static const luaL_Reg fan2lib[] = {
     {"open",           l_open},
     {"close",          l_close},
     {"getdtablesize",  l_getdtablesize},
+    {"memory_stats",   l_memory_stats},
     {NULL, NULL},
 };
 
