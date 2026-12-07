@@ -29,7 +29,13 @@ lives entirely in fan.so's namespace, not the executable's).
 fan.sqlite3.open(path [, flags]) -> db  or  nil, err
 fan.sqlite3.version              — SQLite library version string
 fan.sqlite3.complete(sql)        — sqlite3_complete() heuristic
+fan.sqlite3.memory_used()        — library-wide allocation bytes (read-only)
 ```
+
+`memory_used()` reads `sqlite3_memory_used()` without opening a database,
+forcing collection, or resetting high-water counters. It is not per-connection
+memory and overlaps allocator totals. SQLite memory-status accounting must be
+enabled for a meaningful count; a returned zero is kept as a real zero.
 
 ### Result-code constants (numeric, matching SQLite C API)
 

@@ -693,6 +693,12 @@ static void set_int_const(lua_State *L, const char *name, int val) {
     lua_setfield(L, -2, name);
 }
 
+/* Read the library counter without opening a database or resetting high water. */
+static int l_memory_used(lua_State *L) {
+    lua_pushnumber(L, (lua_Number)sqlite3_memory_used());
+    return 1;
+}
+
 void fan_sqlite3_register(lua_State *L) {
     register_metatable(L, DB_MT,   db_methods,   db_gc);
     register_metatable(L, STMT_MT, stmt_methods, st_gc);
@@ -700,6 +706,7 @@ void fan_sqlite3_register(lua_State *L) {
     lua_newtable(L);
     lua_pushcfunction(L, l_open);        lua_setfield(L, -2, "open");
     lua_pushcfunction(L, l_mod_complete); lua_setfield(L, -2, "complete");
+    lua_pushcfunction(L, l_memory_used); lua_setfield(L, -2, "memory_used");
 
     /* Open flags */
     set_int_const(L, "OPEN_READONLY",     SQLITE_OPEN_READONLY);
