@@ -684,6 +684,13 @@ static void ws_deliver_message(fan_ws_conn_t *w) {
         int ref = w->co_ref;
         w->co = NULL;
         w->co_ref = LUA_NOREF;
+        /* fan_ws_clear_lua_state() runs before lua_close(). A libevent callback
+         * may still arrive during that teardown window, but both co and the
+         * registry ref are already invalid; never touch Lua before this guard. */
+        if (!g_ws_main_L) {
+            if (body) free(body);
+            return;
+        }
         if (body) {
             lua_pushlstring(co, body, len);
             free(body);
@@ -706,6 +713,10 @@ static void ws_fail_parked(fan_ws_conn_t *w, const char *err) {
     int ref = w->co_ref;
     w->co = NULL;
     w->co_ref = LUA_NOREF;
+    /* The event may race Lua teardown after fan_ws_clear_lua_state(). The
+     * parked coroutine and registry ref are invalid in that window, so clear
+     * the ownership fields and never touch the Lua stack. */
+    if (!g_ws_main_L) return;
     lua_pushnil(co);
     lua_pushstring(co, err ? err : "closed");
     fan_coro_wake(g_ws_main_L, co, ref, 2);

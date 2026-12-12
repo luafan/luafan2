@@ -187,13 +187,16 @@ of the opaque pre-M21 `"connection error"`.  Full contract in
 
 The teardown regression test also exposed and guards the shared
 Lua-state lifecycle rule used by other event callbacks: after the clear
-hook, completion paths must do native cleanup without using Lua. The
-cross-module C regression coverage now includes pending HTTP, DNS, UDP,
-TCP receive, FIFO receive, HTTPD handler, and MariaDB async operations
-after `fan_clear_lua_states()`; the arm64 ASan run covers all of these
-paths. WebSocket handshake, frame, recv, and close behavior remains
-covered by `tests/lua/test_websocket.lua` (24 cases), including all
-server-side ownership paths.
+hook, completion paths must do native cleanup without using Lua. WebSocket
+parked-receive failure and message delivery now apply the same rule: once
+`fan_ws_clear_lua_state()` has run, they clear the parked coroutine ownership
+and discard any pending body without touching the coroutine stack or registry.
+The cross-module C regression coverage now includes pending HTTP, DNS, UDP,
+TCP receive, FIFO receive, HTTPD handler, and MariaDB async operations after
+`fan_clear_lua_states()`; the arm64 ASan run covers all of these paths.
+WebSocket handshake, frame, recv, and close behavior remains covered by
+`tests/lua/test_websocket.lua` (24 cases), including all server-side
+ownership paths.
 
 Both suites run in-process against a `fan.tcp.bind` origin server
 built at the top of the file.
