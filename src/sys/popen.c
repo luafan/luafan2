@@ -1032,6 +1032,20 @@ static void popen_release(popen_t *p) {
         p->exit_reason = "closed";
     }
 
+    /* Closing can race with a coroutine parked in recv(). The read events
+     * are gone, so wake it here or its registry ref would pin the coroutine
+     * (and this userdata) forever. Clear the fields before waking because
+     * fan_coro_wake may resume Lua inline. */
+    if (p->waiter && p->waiter_ref != LUA_NOREF) {
+        lua_State *co = p->waiter;
+        int ref = p->waiter_ref;
+        p->waiter = NULL;
+        p->waiter_ref = LUA_NOREF;
+        lua_pushnil(co);
+        lua_pushliteral(co, "closed");
+        fan_coro_wake(g_popen_L, co, ref, 2);
+    }
+
     free_chunks(p);
 }
 

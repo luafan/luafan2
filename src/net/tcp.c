@@ -861,6 +861,11 @@ typedef struct {
     int dispatched_disc;   /* ondisconnected has fired (exactly-once guard) */
 } tcp_async_conn_t;
 
+typedef struct {
+    tcp_async_conn_t *c;
+    char *reason;
+} tcp_async_deferred_disc_args_t;
+
 /* forward */
 static void async_conn_readcb(struct bufferevent *bev, void *arg);
 static void async_conn_eventcb(struct bufferevent *bev, short what, void *arg);
@@ -1288,16 +1293,31 @@ static int l_connect_async(lua_State *L) {
          * no user arg pass-through for a strdup we do not want to leak. */
         c->connecting = 0;
         /* Fire disc from a stub. We reuse a one-shot timer. */
-        struct { tcp_async_conn_t *c; const char *reason; } *args =
-            (void *)malloc(sizeof(*args));
-        if (args) {
-            args->c = c;
-            args->reason = strdup(berr ? berr : "build failed");
-            /* Note: v2 tcp.c does not currently need this pattern elsewhere;
-             * we invoke event_base_once from libevent to defer. */
-            extern void fan_tcp_async_deferred_disc(evutil_socket_t, short, void *);
-            event_base_once(base, -1, EV_TIMEOUT, fan_tcp_async_deferred_disc,
-                            args, &zero);
+        tcp_async_deferred_disc_args_t *args = NULL;
+        int deferred = 0;
+        if (base) {
+            args = (tcp_async_deferred_disc_args_t *)malloc(sizeof(*args));
+            if (args) {
+                args->c = c;
+                args->reason = NULL;
+                args->reason = strdup(berr ? berr : "build failed");
+                if (args->reason) {
+                    /* event_base_once takes ownership only on success. */
+                    extern void fan_tcp_async_deferred_disc(evutil_socket_t, short, void *);
+                    deferred = event_base_once(base, -1, EV_TIMEOUT,
+                        fan_tcp_async_deferred_disc, args, &zero) == 0;
+                }
+                if (!deferred) {
+                    free(args->reason);
+                    free(args);
+                    args = NULL;
+                }
+            }
+        }
+        if (!deferred) {
+            /* OOM, missing loop base, or dispatch failure: release the
+             * temporary allocations and still deliver the required callback. */
+            async_fire_disc(c, berr ? berr : "build failed");
         }
     }
     /* Return the handle. */
@@ -1307,11 +1327,11 @@ static int l_connect_async(lua_State *L) {
 /* One-shot timer callback for deferred build-failure ondisconnected. */
 void fan_tcp_async_deferred_disc(evutil_socket_t fd, short what, void *arg) {
     (void)fd; (void)what;
-    struct { tcp_async_conn_t *c; const char *reason; } *args = arg;
+    tcp_async_deferred_disc_args_t *args = arg;
     tcp_async_conn_t *c = args->c;
     const char *reason = args->reason;
     if (!c->closed) async_fire_disc(c, reason);
-    free((void *)reason);
+    free(args->reason);
     free(args);
 }
 

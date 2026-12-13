@@ -15,6 +15,7 @@ extern const test_suite_t clear_lua_states_suite;
 extern const test_suite_t http_clear_lua_state_suite;
 extern const test_suite_t dns_clear_lua_state_suite;
 extern const test_suite_t udp_clear_lua_state_suite;
+extern const test_suite_t popen_pending_teardown_suite;
 extern const test_suite_t crypto_suite;
 
 int main(void) {
@@ -32,6 +33,7 @@ int main(void) {
         dns_clear_lua_state_suite,
         udp_clear_lua_state_suite,
         crypto_suite,
+        popen_pending_teardown_suite,
     };
     return run_all_suites(suites, (int)(sizeof(suites) / sizeof(suites[0])));
 }

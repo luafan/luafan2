@@ -872,6 +872,8 @@ static int l_request(lua_State *L) {
     r->resp_body    = evbuffer_new();
     r->resp_headers = evbuffer_new();
     if (!r->resp_body || !r->resp_headers) {
+        if (r->resp_body) { evbuffer_free(r->resp_body); r->resp_body = NULL; }
+        if (r->resp_headers) { evbuffer_free(r->resp_headers); r->resp_headers = NULL; }
         return luaL_error(L, "evbuffer_new failed");
     }
     luaL_getmetatable(L, REQ_MT);
