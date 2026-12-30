@@ -65,6 +65,28 @@ s:test("connection refused returns nil, err", function()
   T.not_nil(err)
 end)
 
+s:test("invalid connect timeout rejects without leaking the parked connect", function()
+  local cases = {
+    0 / 0,
+    math.huge,
+    -0.001,
+    2147484,
+  }
+  local seen = 0
+  with_loop(function()
+    for _, timeout in ipairs(cases) do
+      local ok, err = pcall(function()
+        fan.tcp.connect("127.0.0.1", 24199, { timeout = timeout })
+      end)
+      T.falsy(ok)
+      T.truthy(tostring(err):find("timeout out of range", 1, true), tostring(err))
+      seen = seen + 1
+    end
+    fan.loopbreak()
+  end)
+  T.eq(seen, #cases)
+end)
+
 s:test("concurrent connections all echo", function()
   local PORT = 24103
   local N = 8

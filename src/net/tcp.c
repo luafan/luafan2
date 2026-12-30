@@ -69,6 +69,7 @@ typedef struct {
 static void conn_readcb(struct bufferevent *bev, void *arg);
 static void conn_eventcb(struct bufferevent *bev, short what, void *arg);
 static void conn_release_bev(tcp_conn_t *c);
+static void conn_abort_connect(lua_State *L, tcp_conn_t *c);
 
 static void conn_set_err(tcp_conn_t *c, const char *msg) {
     free(c->err);
@@ -378,7 +379,7 @@ static int l_connect(lua_State *L) {
             double sec = lua_tonumber(L, -1);
             if (!isfinite(sec) || sec < 0 || sec > (double)INT_MAX / 1000.0) {
                 lua_pop(L, 1);
-                conn_release_bev(c);
+                conn_abort_connect(L, c);
                 return luaL_error(L, "timeout out of range");
             }
             int ms = (int)(sec * 1000.0);
@@ -391,10 +392,7 @@ static int l_connect(lua_State *L) {
     }
 
     if (bufferevent_socket_connect_hostname(bev, dns, AF_UNSPEC, host, port) < 0) {
-        conn_release_bev(c);
-        c->co = NULL; c->co_ref = LUA_NOREF;
-        if (c->self_ref != LUA_NOREF) { luaL_unref(L, LUA_REGISTRYINDEX, c->self_ref); c->self_ref = LUA_NOREF; }
-        luaL_unref(L, LUA_REGISTRYINDEX, ref);
+        conn_abort_connect(L, c);
         return luaL_error(L, "connect dispatch failed");
     }
     /* park until CONNECTED (returns conn) or failure (returns nil, err). */
@@ -459,6 +457,18 @@ static void conn_release_bev(tcp_conn_t *c) {
         bufferevent_free(c->bev);
     }
     c->bev = NULL;
+}
+static void conn_abort_connect(lua_State *L, tcp_conn_t *c) {
+    conn_release_bev(c);
+    c->co = NULL;
+    if (c->co_ref != LUA_NOREF) {
+        luaL_unref(L, LUA_REGISTRYINDEX, c->co_ref);
+        c->co_ref = LUA_NOREF;
+    }
+    if (c->self_ref != LUA_NOREF) {
+        luaL_unref(L, LUA_REGISTRYINDEX, c->self_ref);
+        c->self_ref = LUA_NOREF;
+    }
 }
 
 

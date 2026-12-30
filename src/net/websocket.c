@@ -401,6 +401,8 @@ static void ws_evcon_closecb(struct evhttp_connection *evcon, void *arg);
 static void ws_teardown_cancel_closecb(struct evhttp_connection *evcon, void *arg);
 static void ws_deferred_teardown_cb(evutil_socket_t fd, short what, void *arg);
 static void ws_schedule_request_only_free(struct evhttp_request *req);
+static void ws_close_teardown(fan_ws_conn_t *w);
+static void ws_protocol_fail(fan_ws_conn_t *w, const char *err);
 
 /* Release one reference on the shared teardown control block. When the
  * refcount drops to 0 the block itself is freed. */
@@ -629,8 +631,7 @@ static void ws_ready_set(fan_ws_conn_t *w, char *buf, size_t len,
     if (w->ready_body) {
         /* backpressure violation — treat as protocol error */
         free(buf);
-        w->err = "recv backpressure violated";
-        w->flags |= WS_ST_EOF;
+        ws_protocol_fail(w, "recv backpressure violated");
         return;
     }
     w->ready_body = buf;
@@ -669,8 +670,7 @@ static void ws_deliver_message(fan_ws_conn_t *w) {
         char *sealed = (char *)malloc(sealed_len);
         if (!sealed) {
             free(body);
-            w->err = "oom";
-            w->flags |= WS_ST_EOF;
+            ws_protocol_fail(w, "oom");
             return;
         }
         if (len > 0) memcpy(sealed, body, len);
@@ -680,8 +680,7 @@ static void ws_deliver_message(fan_ws_conn_t *w) {
         int rc = fan_zlib_inflate_raw_c(sealed, sealed_len, &inflated, &ilen, &ierr);
         free(sealed);
         if (rc != 0) {
-            w->err = ierr ? ierr : "inflate failed";
-            w->flags |= WS_ST_EOF;
+            ws_protocol_fail(w, ierr ? ierr : "inflate failed");
             return;
         }
         body = inflated;
@@ -695,8 +694,7 @@ static void ws_deliver_message(fan_ws_conn_t *w) {
         free(body);
         static const char C1007[2] = { '\x03', '\xef' };
         ws_write_frame(w, 1, FAN_WS_OP_CLOSE, 0, C1007, sizeof C1007);
-        w->err = "protocol error: invalid UTF-8 in text message";
-        w->flags |= WS_ST_EOF;
+        ws_protocol_fail(w, "protocol error: invalid UTF-8 in text message");
         return;
     }
 
@@ -756,9 +754,7 @@ static void ws_readcb(struct bufferevent *bev, void *arg) {
         int rc = fan_ws_parse_frame(in, &f, 1 /* require_mask (server) */, &perr);
         if (rc == 0) return;         /* need more bytes */
         if (rc == -1) {
-            w->err = perr ? perr : "protocol error";
-            w->flags |= WS_ST_EOF;
-            ws_fail_parked(w, w->err);
+            ws_protocol_fail(w, perr ? perr : "protocol error");
             return;
         }
 
@@ -766,9 +762,7 @@ static void ws_readcb(struct bufferevent *bev, void *arg) {
         if (f.rsv1 &&
             (f.opcode == FAN_WS_OP_CONT || !(w->flags & WS_ST_DEFLATE))) {
             fan_ws_frame_dispose(&f);
-            w->err = "protocol error: RSV1 without permessage-deflate";
-            w->flags |= WS_ST_EOF;
-            ws_fail_parked(w, w->err);
+            ws_protocol_fail(w, "protocol error: RSV1 without permessage-deflate");
             return;
         }
 
@@ -805,9 +799,7 @@ static void ws_readcb(struct bufferevent *bev, void *arg) {
             }
             if (!close_ok) {
                 fan_ws_frame_dispose(&f);
-                w->err = "protocol error: invalid close frame";
-                w->flags |= WS_ST_EOF | WS_ST_CLOSE_SENT;
-                ws_fail_parked(w, w->err);
+                ws_protocol_fail(w, "protocol error: invalid close frame");
                 return;
             }
             /* echo close + tear down (send-side only; keep bev alive
@@ -826,9 +818,7 @@ static void ws_readcb(struct bufferevent *bev, void *arg) {
         case FAN_WS_OP_BIN: {
             if (w->msg_op != 0) {
                 fan_ws_frame_dispose(&f);
-                w->err = "protocol error: new data opcode inside fragment";
-                w->flags |= WS_ST_EOF;
-                ws_fail_parked(w, w->err);
+                ws_protocol_fail(w, "protocol error: new data opcode inside fragment");
                 return;
             }
             w->msg_op = f.opcode;
@@ -837,9 +827,7 @@ static void ws_readcb(struct bufferevent *bev, void *arg) {
                 int arc = ws_msg_append(w, f.payload, f.plen);
                 if (arc != 0) {
                     fan_ws_frame_dispose(&f);
-                    w->err = (arc == -2) ? "message too large" : "oom";
-                    w->flags |= WS_ST_EOF;
-                    ws_fail_parked(w, w->err);
+                    ws_protocol_fail(w, (arc == -2) ? "message too large" : "oom");
                     return;
                 }
             }
@@ -858,18 +846,14 @@ static void ws_readcb(struct bufferevent *bev, void *arg) {
         case FAN_WS_OP_CONT: {
             if (w->msg_op == 0) {
                 fan_ws_frame_dispose(&f);
-                w->err = "protocol error: continuation without initial data";
-                w->flags |= WS_ST_EOF;
-                ws_fail_parked(w, w->err);
+                ws_protocol_fail(w, "protocol error: continuation without initial data");
                 return;
             }
             if (f.plen > 0) {
                 int arc = ws_msg_append(w, f.payload, f.plen);
                 if (arc != 0) {
                     fan_ws_frame_dispose(&f);
-                    w->err = (arc == -2) ? "message too large" : "oom";
-                    w->flags |= WS_ST_EOF;
-                    ws_fail_parked(w, w->err);
+                    ws_protocol_fail(w, (arc == -2) ? "message too large" : "oom");
                     return;
                 }
             }
@@ -886,9 +870,7 @@ static void ws_readcb(struct bufferevent *bev, void *arg) {
         }
         default: {
             fan_ws_frame_dispose(&f);
-            w->err = "protocol error: unknown opcode";
-            w->flags |= WS_ST_EOF;
-            ws_fail_parked(w, w->err);
+            ws_protocol_fail(w, "protocol error: unknown opcode");
             return;
         }
         }
@@ -1003,6 +985,12 @@ static void ws_close_teardown(fan_ws_conn_t *w) {
     }
 }
 
+static void ws_protocol_fail(fan_ws_conn_t *w, const char *err) {
+    w->err = err ? err : "protocol error";
+    w->flags |= WS_ST_EOF;
+    ws_close_teardown(w);
+    ws_fail_parked(w, w->err);
+}
 /* ---- Lua-facing methods ------------------------------------------------ */
 
 /* WS:state() -> "open" | "closing" | "closed" */
