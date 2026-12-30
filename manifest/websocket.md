@@ -8,7 +8,7 @@ Both frame implementations cap a single frame and assembled message at 64 MiB. F
 
 ## RFC 6455 close + text validation
 
-Both backends validate inbound CLOSE frames per §5.5.1/§7.4.1: the payload must be empty or carry a 2-byte status code (a 1-byte payload is a protocol error), the code must not be reserved (1004–1006 or 1015–2999, or outside 1000–4999), and any reason must be valid UTF-8. On violation the connection is dropped **without echoing** the bad close. TEXT messages are validated as UTF-8 (after any permessage-deflate inflate) per §8.1; invalid text fails the connection with close code 1007. Locally generated CLOSE frames apply the same code/reason/size validation.
+Both backends validate inbound CLOSE frames per §5.5.1/§7.4.1: the payload must be empty or carry a 2-byte status code (a 1-byte payload is a protocol error), the code must not be reserved (1004–1006 or 1015–2999, or outside 1000–4999), and any reason must be valid UTF-8. On violation the connection is dropped **without echoing** the bad close. TEXT messages are validated as UTF-8 (after any permessage-deflate inflate) per §8.1; invalid text fails the connection with close code 1007. Locally generated CLOSE frames apply the same code/reason/size validation; if queuing a locally generated CLOSE fails, the C backend still marks the connection closed and schedules deferred teardown before returning the write error.
 
 ## Tests
 

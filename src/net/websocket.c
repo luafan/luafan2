@@ -985,6 +985,24 @@ static void ws_evcon_closecb(struct evhttp_connection *evcon, void *arg) {
     }
 }
 
+/* Mark a locally initiated close as terminal and detach the evhttp objects
+ * before scheduling their deferred destruction. This is shared by the normal
+ * CLOSE-send path and the frame-write failure path: even when the CLOSE frame
+ * cannot be queued, the connection must not remain live or bypass teardown. */
+static void ws_close_teardown(fan_ws_conn_t *w) {
+    w->flags |= WS_ST_EOF;
+    if (w->flags & WS_ST_EVCON_LIVE) {
+        struct evhttp_connection *evcon = w->evcon;
+        struct evhttp_request    *req   = w->ev_req;
+        struct bufferevent       *bev   = w->bev;
+        w->evcon  = NULL;
+        w->ev_req = NULL;
+        w->bev    = NULL;
+        w->flags &= ~WS_ST_EVCON_LIVE;
+        ws_schedule_teardown(w, evcon, req, bev);
+    }
+}
+
 /* ---- Lua-facing methods ------------------------------------------------ */
 
 /* WS:state() -> "open" | "closing" | "closed" */
@@ -1150,6 +1168,7 @@ static int l_ws_close(lua_State *L) {
         int write_rc = ws_write_frame(w, 1, FAN_WS_OP_CLOSE, 0, buf, plen);
         if (buf != stack_buf) free(buf);
         if (write_rc != 0) {
+            ws_close_teardown(w);
             lua_pushnil(L);
             lua_pushliteral(L, "write failed");
             return 2;
@@ -1170,21 +1189,7 @@ static int l_ws_close(lua_State *L) {
      * timer; the cancel-only hook is how we learn libevent is freeing
      * the evcon out from under us and marks the pending ctl cancelled.
      * Without it the timer would double-free the evcon (UAF). */
-    if (w->flags & WS_ST_EVCON_LIVE) {
-        struct evhttp_connection *evcon = w->evcon;
-        struct evhttp_request    *req   = w->ev_req;
-        struct bufferevent       *bev   = w->bev;
-        w->evcon  = NULL;
-        w->ev_req = NULL;
-        w->bev    = NULL;
-        w->flags &= ~WS_ST_EVCON_LIVE;
-        /* From the local API's perspective the connection is done — the
-         * TCP-level FIN is on the way. Mark EOF so :state() reports
-         * "closed" immediately, matching v1 semantics (test_websocket
-         * expects "closed" right after :close()). */
-        w->flags |= WS_ST_EOF;
-        ws_schedule_teardown(w, evcon, req, bev);
-    }
+    ws_close_teardown(w);
     lua_pushboolean(L, 1);
     return 1;
 }
