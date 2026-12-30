@@ -123,6 +123,298 @@ local function encode_client_frame(fin, opcode, payload, rsv1)
   return hdr .. mask .. table.concat(out)
 end
 
+local function encode_unmasked_frame(fin, opcode, payload)
+  local b1 = (fin and 0x80 or 0) | (opcode & 0x0f)
+  local n = #payload
+  if n < 126 then return string.char(b1, n) .. payload end
+  if n < 65536 then
+    return string.char(b1, 126) .. string.pack(">I2", n) .. payload
+  end
+  return string.char(b1, 127) .. string.pack(">I8", n) .. payload
+end
+
+local function encode_client_control_frame(opcode, payload)
+  return encode_client_frame(true, opcode, payload, false)
+end
+
+local function encode_client_fragment(fin, opcode, payload)
+  return encode_client_frame(fin, opcode, payload, false)
+end
+
+s:test("rejects unmasked client frames on the pure-Lua backend", function()
+  local PORT = 24610
+  local server, err_seen
+  run(function()
+    server = assert(httpd.bind{ backend = "lua", port = PORT, handler = function(req)
+      local ws = assert(req:websocket_accept())
+      local _, err = ws:recv()
+      err_seen = err
+    end })
+    local c = assert(fan.tcp.connect("127.0.0.1", PORT))
+    do_handshake(c, "/mask")
+    c:send(encode_unmasked_frame(true, 0x1, "bad"))
+    fan.sleep(0.02)
+    c:close()
+  end)
+  if server then server:close() end
+  T.truthy(err_seen and err_seen:find("mask", 1, true), tostring(err_seen))
+end)
+
+-- This case streams 65 MiB of masked frames through the pure-Lua unmasker.
+-- Under the coverage gate both endpoints run with the luacov debug hook,
+-- which makes the per-byte Lua masking path far too slow (the suite
+-- previously timed out here). The behaviour is still pinned by this test
+-- in normal and --asan runs; coverage relies on the surrounding
+-- frame-parsing lines, which the other cases exercise.
+if os.getenv("LUAFAN_COVERAGE") ~= "1" then
+s:test("rejects oversized fragmented messages on the pure-Lua backend", function()
+  local PORT = 24611
+  local server, err_seen
+  run(function()
+    server = assert(httpd.bind{ backend = "lua", port = PORT, handler = function(req)
+      local ws = assert(req:websocket_accept())
+      local _, err = ws:recv()
+      err_seen = err
+    end })
+    local c = assert(fan.tcp.connect("127.0.0.1", PORT))
+    do_handshake(c, "/limit")
+    local chunk = string.rep("x", 1024 * 1024)
+    for i = 1, 65 do
+      c:send(encode_client_fragment(i == 65, i == 1 and 0x1 or 0x0, chunk))
+    end
+    local waited = 0
+    -- Generous cap: under ASan the pure-Lua unmask path processes 65 MiB
+    -- far slower than a normal build; the error still arrives, just later.
+    while not err_seen and waited < 30.0 do
+      fan.sleep(0.05)
+      waited = waited + 0.05
+    end
+    c:close()
+  end)
+  if server then server:close() end
+  T.truthy(err_seen and (err_seen:find("large", 1, true) or err_seen:find("size", 1, true)), tostring(err_seen))
+end)
+end  -- LUAFAN_COVERAGE guard for the 65 MiB fragmented-message case
+
+s:test("C backend rejects oversized ping payload", function()
+  local PORT = 24612
+  local server, err_seen
+  run(function()
+    server = assert(httpd.bind{ backend = "c", port = PORT, handler = function(req)
+      local ws = assert(req:websocket_accept())
+      local _, err = ws:recv()
+      err_seen = err
+    end })
+    local c = assert(fan.tcp.connect("127.0.0.1", PORT))
+    do_handshake(c, "/control")
+    c:send(encode_client_control_frame(0x9, string.rep("p", 126)))
+    fan.sleep(0.02)
+    c:close()
+  end)
+  if server then server:close() end
+  T.truthy(err_seen, "C backend must reject oversized control frames")
+end)
+
+s:test("pure-Lua backend rejects oversized outbound ping payload", function()
+  local PORT = 24613
+  local server, ok, err_seen
+  run(function()
+    server = assert(httpd.bind{ backend = "lua", port = PORT, handler = function(req)
+      local ws = assert(req:websocket_accept())
+      ok, err_seen = ws:ping(string.rep("p", 126))
+      ws:close(1000)
+    end })
+    local c = assert(fan.tcp.connect("127.0.0.1", PORT))
+    do_handshake(c, "/outbound-control")
+    fan.sleep(0.02)
+    c:close()
+  end)
+  if server then server:close() end
+  T.is_nil(ok)
+  T.truthy(err_seen and err_seen:find("control", 1, true), tostring(err_seen))
+end)
+
+----------------------------------------------------------------------
+-- RFC 6455 §5.5.1 close-frame validation + §8.1 text UTF-8 validation
+----------------------------------------------------------------------
+local function close_payload(code, reason)
+  return string.pack(">I2", code) .. (reason or "")
+end
+
+-- Both backends must reject a CLOSE frame carrying a reserved status code
+-- (RFC 6455 §7.4.1: 1004-1006, 1015-2999) without echoing it.
+local function test_invalid_close_code(backend, PORT)
+  local server, err_seen
+  run(function()
+    server = assert(httpd.bind{ backend = backend, port = PORT, handler = function(req)
+      local ws = assert(req:websocket_accept())
+      local _, err = ws:recv()
+      err_seen = err
+    end })
+    local c = assert(fan.tcp.connect("127.0.0.1", PORT))
+    do_handshake(c, "/badclose")
+    c:send(encode_client_control_frame(0x8, close_payload(1017, "reserved")))
+    local waited = 0
+    while not err_seen and waited < 2.0 do
+      fan.sleep(0.02)
+      waited = waited + 0.02
+    end
+    c:close()
+  end)
+  if server then server:close() end
+  T.truthy(err_seen and err_seen:find("invalid close", 1, true), tostring(err_seen))
+end
+
+s:test("C backend rejects CLOSE with reserved status code", function()
+  test_invalid_close_code("c", 24614)
+end)
+
+s:test("pure-Lua backend rejects CLOSE with reserved status code", function()
+  test_invalid_close_code("lua", 24615)
+end)
+
+-- A 1-byte CLOSE payload is a protocol error (no complete status code).
+local function test_short_close_payload(backend, PORT)
+  local server, err_seen
+  run(function()
+    server = assert(httpd.bind{ backend = backend, port = PORT, handler = function(req)
+      local ws = assert(req:websocket_accept())
+      local _, err = ws:recv()
+      err_seen = err
+    end })
+    local c = assert(fan.tcp.connect("127.0.0.1", PORT))
+    do_handshake(c, "/shortclose")
+    c:send(encode_client_control_frame(0x8, "\x03"))
+    local waited = 0
+    while not err_seen and waited < 2.0 do
+      fan.sleep(0.02)
+      waited = waited + 0.02
+    end
+    c:close()
+  end)
+  if server then server:close() end
+  T.truthy(err_seen and err_seen:find("invalid close", 1, true), tostring(err_seen))
+end
+
+s:test("C backend rejects 1-byte CLOSE payload", function()
+  test_short_close_payload("c", 24616)
+end)
+
+s:test("pure-Lua backend rejects 1-byte CLOSE payload", function()
+  test_short_close_payload("lua", 24617)
+end)
+
+-- Invalid UTF-8 in a TEXT message must fail the connection (RFC 6455 §8.1,
+-- close code 1007). BINARY frames carrying the same bytes stay legal.
+local function test_invalid_utf8_text(backend, PORT)
+  local server, err_seen
+  run(function()
+    server = assert(httpd.bind{ backend = backend, port = PORT, handler = function(req)
+      local ws = assert(req:websocket_accept())
+      local _, err = ws:recv()
+      err_seen = err
+    end })
+    local c = assert(fan.tcp.connect("127.0.0.1", PORT))
+    do_handshake(c, "/badutf8")
+    c:send(encode_client_frame(true, 0x1, "ok\xff\xfe"))
+    local waited = 0
+    while not err_seen and waited < 2.0 do
+      fan.sleep(0.02)
+      waited = waited + 0.02
+    end
+    c:close()
+  end)
+  if server then server:close() end
+  T.truthy(err_seen and err_seen:find("UTF-8", 1, true), tostring(err_seen))
+end
+
+s:test("C backend fails connection on invalid UTF-8 text frame", function()
+  test_invalid_utf8_text("c", 24618)
+end)
+
+s:test("pure-Lua backend fails connection on invalid UTF-8 text frame", function()
+  test_invalid_utf8_text("lua", 24619)
+end)
+
+-- A valid CLOSE with code + reason must be echoed with the same payload.
+local function test_close_echo(backend, PORT)
+  local echoed
+  run(function()
+    local server = assert(httpd.bind{ backend = backend, port = PORT, handler = function(req)
+      local ws = assert(req:websocket_accept())
+      ws:recv()
+    end })
+    local c = assert(fan.tcp.connect("127.0.0.1", PORT))
+    do_handshake(c, "/echo")
+    c:send(encode_client_control_frame(0x8, close_payload(1000, "bye")))
+    local buf = ""
+    local hdr
+    hdr, buf = read_n(c, buf, 2)
+    if hdr then
+      local b1, b2 = hdr:byte(1, 2)
+      local op   = b1 & 0x0f
+      local plen = b2 & 0x7f
+      if op == 0x8 and plen > 0 then
+        local payload
+        payload, buf = read_n(c, buf, plen)
+        echoed = payload
+      end
+    end
+    c:close()
+    server:close()
+  end)
+  T.not_nil(echoed, "server must echo the CLOSE frame")
+  T.eq(echoed:sub(1, 2), string.pack(">I2", 1000))
+  T.eq(echoed:sub(3), "bye")
+end
+
+s:test("C backend echoes valid CLOSE code + reason", function()
+  test_close_echo("c", 24620)
+end)
+
+s:test("pure-Lua backend echoes valid CLOSE code + reason", function()
+  test_close_echo("lua", 24621)
+end)
+
+-- An EMPTY CLOSE payload is legal (RFC 6455 §5.5.1) and must be echoed
+-- as-is — NOT rewritten to a 1000 status code. Pins the Lua/C parity
+-- against regressions like `code or 1000` creeping back in.
+local function test_close_echo_empty(backend, PORT)
+  local echoed
+  run(function()
+    local server = assert(httpd.bind{ backend = backend, port = PORT, handler = function(req)
+      local ws = assert(req:websocket_accept())
+      ws:recv()
+    end })
+    local c = assert(fan.tcp.connect("127.0.0.1", PORT))
+    do_handshake(c, "/echo-empty")
+    c:send(encode_client_control_frame(0x8, ""))
+    local buf = ""
+    local hdr
+    hdr, buf = read_n(c, buf, 2)
+    if hdr then
+      local b1, b2 = hdr:byte(1, 2)
+      local op   = b1 & 0x0f
+      local plen = b2 & 0x7f
+      if op == 0x8 then
+        echoed = plen > 0 and select(1, read_n(c, buf, plen)) or ""
+      end
+    end
+    c:close()
+    server:close()
+  end)
+  T.not_nil(echoed, "server must echo the empty CLOSE frame")
+  T.eq(#echoed, 0, "echoed CLOSE payload must stay empty")
+end
+
+s:test("C backend echoes empty CLOSE payload as-is", function()
+  test_close_echo_empty("c", 24622)
+end)
+
+s:test("pure-Lua backend echoes empty CLOSE payload as-is", function()
+  test_close_echo_empty("lua", 24623)
+end)
+
 local function read_server_frame(c, buf)
   local hdr; hdr, buf = read_n(c, buf, 2)
   if not hdr then return nil, "eof" end

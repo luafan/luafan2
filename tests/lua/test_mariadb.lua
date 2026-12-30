@@ -104,6 +104,8 @@ s:test("parameterised query: '?' expansion with escaping", function()
   T.eq(#rows, 1); T.eq(rows[1].v, "with ' quote")
   local rows2 = db:query("SELECT v FROM t WHERE v = ?", "sql inject; DROP")
   T.eq(#rows2, 1)
+  local literal = db:query("SELECT '?' AS v", "unused")
+  T.eq(#literal, 1); T.eq(literal[1].v, "?")
   db:exec("DROP TABLE t")
   db:close()
 end)
@@ -174,6 +176,45 @@ s:test("bad SQL surfaces nil, err", function()
   local db = fresh()
   local ok, err = db:exec("NOT A QUERY")
   T.is_nil(ok); T.truthy(err); T.truthy(err:find("mariadb"))
+  db:close()
+end)
+
+s:test("invalid bind types raise without leaking or corrupting the connection", function()
+  local db = fresh()
+  -- The '?' expansion path raises via luaL_error (longjmp). The C side
+  -- must free its native buffers (the expanded-SQL buffer) before
+  -- raising, otherwise every failed call leaks. Under --asan/LSan the
+  -- loop makes any regression visible at process exit.
+  for i = 1, 200 do
+    local ok, err = pcall(db.query, db, "SELECT ?", {})
+    T.falsy(ok, "table bind arg must raise")
+    T.truthy(tostring(err):find("cannot bind Lua"), tostring(err))
+  end
+  -- The connection must still be fully usable afterwards.
+  local rows = db:query("SELECT 1 AS v", 42)
+  T.eq(#rows, 1); T.eq(rows[1].v, 1)
+  db:close()
+end)
+
+s:test("long string parameter with tricky bytes expands via direct append", function()
+  local db = fresh()
+  -- ~88KB containing quotes, backslashes, and placeholder-like bytes that
+  -- must survive escaping + the single-pass direct-append output path.
+  local big = string.rep("a'b\\c\"d?e--f/*g*/", 4000)
+  local rows = db:query("SELECT ? AS v", big)
+  T.eq(#rows, 1)
+  T.eq(rows[1].v, big)
+  db:close()
+end)
+
+s:test("more ? than params surfaces nil, err on the sync path", function()
+  local db = fresh()
+  local ok, err = db:query("SELECT ?, ?", 1)
+  T.is_nil(ok)
+  T.truthy(err and err:find("more ? than params", 1, true), tostring(err))
+  -- connection still usable
+  local rows = db:query("SELECT 2 AS v")
+  T.eq(#rows, 1); T.eq(rows[1].v, 2)
   db:close()
 end)
 

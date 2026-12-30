@@ -110,7 +110,9 @@ out of scope in v2.
   callback contract.
 * `onsend(size)` returns a string chunk or `nil` to finish; `onbodylength` is
   called as `onbodylength(args)` with the v1 options table as self and its
-  numeric result controls the upload length.
+  numeric result controls the upload length. Both backends cap the accumulated
+  upload body at 64 MiB (`onsend body exceeds 64MiB`); the pure-Lua backend
+  additionally closes its connection on any `onsend`/`onbodylength` error path.
 * `oncomplete(response)` receives both successful and error response tables
   and suppresses the normal return value; callback errors are logged without
   replacing the response protocol.
@@ -164,8 +166,9 @@ of the opaque pre-M21 `"connection error"`.  Full contract in
 
 * `tests/lua/test_http.lua` — Lua backend end-to-end (pinned via
   `__FAN_HTTP_BACKEND_DEFAULT = "lua"`); covers verb-form dispatch,
-  chunked reader, redirect loop, `responseCode` alias, the M16.4
-  `set_default_follow_redirects` knob, and the M20 streaming
+  chunked reader, connection-close framing, bounded response header lines,
+  TCP-backed stalled-response timeouts, redirect loop, `responseCode` alias,
+  the M16.4 `set_default_follow_redirects` knob, and the M20 streaming
   callbacks (onheader / onreceive / buffered=false / cancellation).
 * `tests/lua/test_http_c.lua` — C backend focused suite; covers the
   same response contract (including `responseCode`), TLS + libcurl
@@ -195,8 +198,11 @@ The cross-module C regression coverage now includes pending HTTP, DNS, UDP,
 TCP receive, FIFO receive, HTTPD handler, and MariaDB async operations after
 `fan_clear_lua_states()`; the arm64 ASan run covers all of these paths.
 WebSocket handshake, frame, recv, and close behavior remains covered by
-`tests/lua/test_websocket.lua` (24 cases), including all server-side
-ownership paths.
+`tests/lua/test_websocket.lua` (28 cases), including mask enforcement,
+bounded fragmented messages, and control-frame limits. The large fragmented
+message case is green in normal and ASan modes; coverage instrumentation can
+exceed the per-test timeout because it intentionally processes 65 MiB of
+masked frames.
 
 Both suites run in-process against a `fan.tcp.bind` origin server
 built at the top of the file.

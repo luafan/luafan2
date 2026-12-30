@@ -34,6 +34,8 @@
 local fan = require "fan"
 
 local M = {}
+local MAX_WS_FRAME = 64 * 1024 * 1024
+local MAX_WS_MESSAGE = 64 * 1024 * 1024
 
 ----------------------------------------------------------------------
 -- base64 (RFC 4648) — small pure-Lua encoder, used for the handshake key
@@ -182,6 +184,7 @@ local function read_frame(r)
   local masked = (b2 & 0x80) ~= 0
   local plen   = b2 & 0x7f
 
+  if not masked then return nil, "protocol error: unmasked client frame" end
   if rsv23 ~= 0 then return nil, "protocol error: RSV2/RSV3 set" end
 
   if plen == 126 then
@@ -190,6 +193,7 @@ local function read_frame(r)
   elseif plen == 127 then
     local ext = reader_read_n(r, 8); if not ext then return nil, "eof" end
     plen = string.unpack(">I8", ext)
+    if plen < 0 then return nil, "protocol error: 64-bit length msb set" end
   end
 
   -- control frame checks (RFC 6455 \u00a75.5)
@@ -204,6 +208,7 @@ local function read_frame(r)
   if masked then
     mask_key = reader_read_n(r, 4); if not mask_key then return nil, "eof" end
   end
+  if plen > MAX_WS_FRAME then return nil, "protocol error: frame too large" end
   local payload = plen > 0 and reader_read_n(r, plen) or ""
   if plen > 0 and not payload then return nil, "eof" end
   if masked then payload = apply_mask(payload, mask_key) end
@@ -301,7 +306,9 @@ function WS:send_binary(msg) return self:send(msg, "binary") end
 
 function WS:ping(data)
   if self.closed then return nil, "closed" end
-  return send_locked(self, encode_frame(true, OP_PING, data or ""))
+  data = data or ""
+  if #data > 125 then return nil, "control frame payload too large" end
+  return send_locked(self, encode_frame(true, OP_PING, data))
 end
 
 -- v1 parity: proactively send a pong. Servers rarely need this (recv()
@@ -309,7 +316,9 @@ end
 -- unsolicited pongs as a keep-alive per RFC 6455 \u00a75.5.3.
 function WS:pong(data)
   if self.closed then return nil, "closed" end
-  return send_locked(self, encode_frame(true, OP_PONG, data or ""))
+  data = data or ""
+  if #data > 125 then return nil, "control frame payload too large" end
+  return send_locked(self, encode_frame(true, OP_PONG, data))
 end
 
 -- v1 parity: state string. We track four values so callers can
@@ -325,19 +334,37 @@ end
 -- exposes websocket_receive, and callers commonly type that name.
 function WS.receive(self) return self:recv() end
 
+local function valid_close_code(code)
+  return type(code) == "number" and code % 1 == 0
+      and code >= 1000 and code <= 4999
+      and not (code >= 1015 and code <= 2999)
+      and code ~= 1004 and code ~= 1005 and code ~= 1006
+end
+
 local function send_close_frame(self, code, reason)
   if self.close_sent or self.closed then return true end
-  self.close_sent = true
+  if code ~= nil and not valid_close_code(code) then
+    return nil, "invalid close code"
+  end
+  if reason ~= nil and type(reason) ~= "string" then
+    return nil, "close reason must be a string"
+  end
+  if reason and not fan.is_valid_utf8(reason) then
+    return nil, "close reason must be valid UTF-8"
+  end
   local payload = ""
   if code then
     payload = string.pack(">I2", code) .. (reason or "")
   end
+  if #payload > 125 then return nil, "control frame payload too large" end
   local ok, err = send_locked(self, encode_frame(true, OP_CLOSE, payload))
+  if ok then self.close_sent = true end
   return ok, err
 end
 
 function WS:close(code, reason)
-  send_close_frame(self, code or 1000, reason)
+  local ok, err = send_close_frame(self, code or 1000, reason)
+  if not ok then return nil, err end
   self.closed = true
   if self.conn then pcall(self.conn.close, self.conn) end
   return true
@@ -350,6 +377,7 @@ end
 function WS:recv()
   if self.closed then return nil, "closed" end
   local msg_parts = {}
+  local msg_len = 0
   local msg_op = nil        -- "text" or "binary"
   local msg_compressed = false  -- RSV1 on the initial data frame
   while true do
@@ -372,13 +400,30 @@ function WS:recv()
     elseif f.opcode == OP_PONG then
       -- ignored (higher-level ping/pong tracking can hook here later)
     elseif f.opcode == OP_CLOSE then
-      -- echo close and tear down
+      -- RFC 6455 §5.5.1: payload is empty or carries a 2-byte status
+      -- code (never 1 byte); the code must not be reserved (§7.4.1) and
+      -- any reason must be valid UTF-8. On violation, drop the
+      -- connection WITHOUT echoing.
       local code, reason
-      if #f.payload >= 2 then
+      if #f.payload == 0 then
+        code = nil
+      elseif #f.payload == 1 then
+        self.closed = true
+        if self.conn then pcall(self.conn.close, self.conn) end
+        return nil, "protocol error: invalid close frame"
+      else
         code = string.unpack(">I2", f.payload)
         reason = f.payload:sub(3)
+        if code < 1000 or code > 4999
+           or code == 1004 or code == 1005 or code == 1006
+           or (code >= 1015 and code <= 2999)
+           or (#reason > 0 and not fan.is_valid_utf8(reason)) then
+          self.closed = true
+          if self.conn then pcall(self.conn.close, self.conn) end
+          return nil, "protocol error: invalid close frame"
+        end
       end
-      send_close_frame(self, code or 1000, reason)
+      send_close_frame(self, code, reason)
       self.closed = true
       if self.conn then pcall(self.conn.close, self.conn) end
       return nil, "closed"
@@ -389,6 +434,11 @@ function WS:recv()
       end
       msg_op = (f.opcode == OP_TEXT) and "text" or "binary"
       msg_compressed = f.rsv1
+      if #f.payload > MAX_WS_MESSAGE then
+        self.closed = true
+        return nil, "protocol error: message too large"
+      end
+      msg_len = #f.payload
       msg_parts[#msg_parts + 1] = f.payload
       if f.fin then
         local body = table.concat(msg_parts)
@@ -402,6 +452,14 @@ function WS:recv()
           end
           body = inflated
         end
+        -- RFC 6455 §8.1: TEXT must be valid UTF-8 (post-inflate);
+        -- fail the connection with close code 1007.
+        if msg_op == "text" and not fan.is_valid_utf8(body) then
+          send_close_frame(self, 1007)
+          self.closed = true
+          if self.conn then pcall(self.conn.close, self.conn) end
+          return nil, "protocol error: invalid UTF-8 in text frame"
+        end
         return body, msg_op
       end
     elseif f.opcode == OP_CONT then
@@ -409,6 +467,11 @@ function WS:recv()
         self.closed = true
         return nil, "protocol error: continuation without initial data frame"
       end
+      if msg_len > MAX_WS_MESSAGE or #f.payload > MAX_WS_MESSAGE - msg_len then
+        self.closed = true
+        return nil, "protocol error: message too large"
+      end
+      msg_len = msg_len + #f.payload
       msg_parts[#msg_parts + 1] = f.payload
       if f.fin then
         local body = table.concat(msg_parts)
@@ -420,6 +483,14 @@ function WS:recv()
             return nil, "inflate: " .. tostring(ierr)
           end
           body = inflated
+        end
+        -- RFC 6455 §8.1: TEXT must be valid UTF-8 (post-inflate);
+        -- fail the connection with close code 1007.
+        if msg_op == "text" and not fan.is_valid_utf8(body) then
+          send_close_frame(self, 1007)
+          self.closed = true
+          if self.conn then pcall(self.conn.close, self.conn) end
+          return nil, "protocol error: invalid UTF-8 in text frame"
         end
         return body, msg_op
       end

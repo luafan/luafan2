@@ -139,8 +139,8 @@ int fan_zlib_inflate_raw_c(const char *in, size_t inlen,
     }
 
     /* incremental output buffer, doubles on demand up to a hard ceiling */
-    size_t cap = inlen * 4 + 64;
     const size_t HARD_MAX = 64 * 1024 * 1024;  /* 64 MiB decompressed cap */
+    size_t cap = inlen < (HARD_MAX - 64) / 4 ? inlen * 4 + 64 : HARD_MAX;
     unsigned char *buf = (unsigned char *)malloc(cap);
     if (!buf) {
         inflateEnd(&s);
@@ -154,8 +154,8 @@ int fan_zlib_inflate_raw_c(const char *in, size_t inlen,
 
     while (1) {
         if (used == cap) {
-            size_t newcap = cap * 2;
-            if (newcap > HARD_MAX) {
+            size_t newcap = cap > HARD_MAX / 2 ? HARD_MAX : cap * 2;
+            if (newcap <= cap) {
                 inflateEnd(&s); free(buf);
                 if (errmsg) *errmsg = "decompressed size exceeds cap";
                 return -1;
@@ -174,8 +174,10 @@ int fan_zlib_inflate_raw_c(const char *in, size_t inlen,
         used = cap - s.avail_out;
         if (rc == Z_STREAM_END) break;
         if (rc == Z_BUF_ERROR && s.avail_in == 0) {
-            /* need more input but caller supplied all it had */
-            break;
+            if (inlen >= 4 && memcmp(in + inlen - 4, "\0\0\xff\xff", 4) == 0) break;
+            inflateEnd(&s); free(buf);
+            if (errmsg) *errmsg = "truncated deflate stream";
+            return -1;
         }
         if (rc != Z_OK) {
             inflateEnd(&s); free(buf);

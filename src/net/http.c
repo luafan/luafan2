@@ -1105,7 +1105,6 @@ static int l_request(lua_State *L) {
     lua_getfield(L, 1, "onsend");
     if (lua_isfunction(L, -1)) {
         r->onsend_ref = luaL_ref(L, LUA_REGISTRYINDEX);
-        size_t cap = 0;
         for (;;) {
             lua_rawgeti(L, LUA_REGISTRYINDEX, r->onsend_ref);
             lua_pushinteger(L, 16384);
@@ -1117,6 +1116,11 @@ static int l_request(lua_State *L) {
             size_t part_len = 0;
             const char *part = lua_tolstring(L, -1, &part_len);
             if (!part) { lua_pop(L, 1); return luaL_error(L, "onsend must return string or nil"); }
+            const size_t max_onsend = 64 * 1024 * 1024;
+            if (part_len > max_onsend || r->body_len > max_onsend - part_len) {
+                lua_pop(L, 1);
+                return luaL_error(L, "onsend body exceeds 64MiB");
+            }
             char *next = (char *)realloc(r->body_copy, r->body_len + part_len + 1);
             if (!next) { lua_pop(L, 1); return luaL_error(L, "onsend body out of memory"); }
             r->body_copy = next;
@@ -1124,9 +1128,7 @@ static int l_request(lua_State *L) {
             r->body_len += part_len;
             r->body_copy[r->body_len] = '\0';
             lua_pop(L, 1);
-            cap += part_len;
             if (part_len == 0 || part_len < 16384) break;
-            if (cap > 64 * 1024 * 1024) return luaL_error(L, "onsend body exceeds 64MiB");
         }
         curl_easy_setopt(r->easy, CURLOPT_POSTFIELDS, r->body_copy ? r->body_copy : "");
         curl_easy_setopt(r->easy, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)r->body_len);

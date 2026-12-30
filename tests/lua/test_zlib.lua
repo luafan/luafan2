@@ -55,10 +55,21 @@ end)
 s:test("inflate_raw rejects garbage input", function()
   -- 8 random bytes are extremely unlikely to be a valid raw deflate stream
   local ok, err = fan.zlib.inflate_raw("\1\2\3\4\5\6\7\8")
-  -- Note: raw inflate is permissive; the guard is that it MUST return
-  -- either a shorter/invalid decode or an error. We just assert that the
-  -- call does not crash and that any error is surfaced as nil,err.
   if not ok then T.not_nil(err) end
+end)
+
+s:test("inflate_raw rejects a truncated deflate stream", function()
+  local compressed = assert(fan.zlib.deflate_raw(string.rep("truncate-me", 100)))
+  local ok, err = fan.zlib.inflate_raw(compressed:sub(1, -2))
+  T.is_nil(ok)
+  T.not_nil(err)
+end)
+
+s:test("inflate_raw keeps decompressed allocation within the documented cap", function()
+  local compressed = assert(fan.zlib.deflate_raw(string.rep("cap-check", 1024 * 1024)))
+  local ok, err = fan.zlib.inflate_raw(compressed)
+  T.not_nil(ok, err)
+  T.eq(#ok, 9 * 1024 * 1024)
 end)
 
 s:test("large payload round-trip (256 KiB text)", function()

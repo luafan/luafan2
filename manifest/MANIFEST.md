@@ -25,7 +25,11 @@ not planning notes.
 - [fan.sqlite3](sqlite3.md) — M5 + M16.1 native SQLite3 binding.
   Zero LuaRocks dependencies; drop-in replacement for the `lsqlite3`
   binding (matching API names, numeric result codes, iterator shapes,
-  named parameters, column metadata).
+  named parameters, column metadata). `db:close()` preserves a busy handle
+  until statements are finalized, and invalid query bind types finalize
+  safely before raising.
+- [fan.mariadb](mariadb.md) — M5.5 synchronous/async MariaDB binding with
+  context-aware `?` expansion and checked SQL-buffer growth.
 - [fan.orm](orm.md) — M5 + M16.2 active-record ORM base with SQLite
   and MariaDB driver adapters.  Rows returned by insert/find_by/list
   are live objects with `:update()` / `:delete()` / `:remove()`
@@ -57,9 +61,13 @@ not planning notes.
   with specific DNS / TLS / socket-errno diagnostics.
 
 ## HTTP client
-- [fan.http](http.md) — M4 + M13.C + M16.4 + M20 + M21 HTTP/1.1 client shim over either the libcurl C backend or the pure-Lua backend. Shared response shape, both verb forms, redirect defaults, `onheader` / decoded-body `onreceive` streaming callbacks on **both** backends with buffered / `buffered=false` modes, and per-request / module-scoped CA bundle pinning (`cainfo` / `capath`) on both backends.
+- [fan.http](http.md) — M4 + M13.C + M16.4 + M20 + M21 HTTP/1.1 client shim over either the libcurl C backend or the pure-Lua backend. Shared response shape, both verb forms, redirect defaults, `onheader` / decoded-body `onreceive` streaming callbacks on **both** backends with buffered / `buffered=false` modes, per-request / module-scoped CA bundle pinning (`cainfo` / `capath`), bounded pure-Lua header lines, and TCP-backed request timeouts on both backends.
 - [M20 HTTP streaming callbacks](m20-http-streaming.md) — `onheader`/`onreceive` on both Pure Lua and libcurl backends, buffered vs streaming-only modes, and callback cancellation/error semantics.
 - [M21 HTTPS CA pinning + TLS diagnostics](m21-tls-diagnostics.md) — pure-Lua HTTPS gains `cainfo` / `capath` per-request and module-scoped defaults; TLS / socket / DNS errors surface specific reasons (was opaque `"connection error"`); `SSL_CERT_FILE` / `SSL_CERT_DIR` env vars honoured for the process-wide default trust store.
+
+## WebSocket and compression
+- [fan.websocket](websocket.md) — RFC 6455 server framing with mask enforcement, bounded frames/messages, control-frame validation, fragmentation, close/ping handling, and permessage-deflate.
+- [fan.zlib](zlib.md) — bounded raw inflate/deflate and gzip helpers with truncated-stream detection.
 
 ## Codecs
 - [Codec — objectbuf and stream compatibility](codec-json-objectbuf-stream.md) — v1-compatible section/index objectbuf protocol with symbol/sample compression APIs, plus little-endian fan.stream wire compatibility.

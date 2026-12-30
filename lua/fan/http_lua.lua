@@ -90,6 +90,8 @@ local function new_reader(conn)
   return setmetatable({ conn = conn, buf = "", pos = 1, onreceive = nil }, Reader)
 end
 
+local MAX_HEADER_LINE = 64 * 1024
+
 local function invoke_onreceive(reader, chunk)
   if not reader.onreceive or #chunk == 0 then return true end
   local ok, result = pcall(reader.onreceive, chunk)
@@ -127,8 +129,12 @@ function Reader:read_line()
     local nl = self.buf:find("\r\n", self.pos, true)
     if nl then
       local line = self.buf:sub(self.pos, nl - 1)
+      if #line > MAX_HEADER_LINE then return nil, "header line too large" end
       self.pos = nl + 2
       return line
+    end
+    if #self.buf - self.pos + 1 > MAX_HEADER_LINE then
+      return nil, "header line too large"
     end
     local ok, err = self:_fill()
     if not ok then return nil, err end
@@ -159,10 +165,13 @@ function Reader:read_until_eof()
     chunks[#chunks + 1] = pending
   end
   while true do
-    local data = self.conn:receive()
-    if not data then break end
-    local ok, err = invoke_onreceive(self, data)
-    if not ok then return reader_error(self, err) end
+    local data, err = self.conn:receive()
+    if not data then
+      if err == "eof" then break end
+      return nil, err or "connection closed"
+    end
+    local ok, callback_err = invoke_onreceive(self, data)
+    if not ok then return reader_error(self, callback_err) end
     chunks[#chunks + 1] = data
   end
   return table.concat(chunks)
@@ -265,38 +274,60 @@ local function do_once(opts)
   -- through /etc/hosts for the same origin cert.
   local cainfo = opts.cainfo or M._cainfo
   local capath = opts.capath or M._capath
-  local conn, cerr = fan.tcp.connect(host, port, {
+  local timeout = opts.timeout
+  local tcp_opts = {
     ssl = (scheme == "https"),
     verify_peer = verify,
     verify_host = verify,
     ssl_host    = opts.ssl_host,
     cainfo      = cainfo,
     capath      = capath,
-  })
+  }
+  if timeout ~= nil then
+    tcp_opts.timeout = timeout
+    tcp_opts.connect_timeout = timeout
+    tcp_opts.read_timeout = timeout
+    tcp_opts.write_timeout = timeout
+  end
+  local conn, cerr = fan.tcp.connect(host, port, tcp_opts)
   if not conn then return nil, "connect: " .. tostring(cerr) end
+
+  -- The TCP layer owns connect/read/write timeout enforcement. Keeping one
+  -- timer there avoids a second coroutine racing conn:close() with the
+  -- bufferevent timeout callback.
 
   -- build request
   local body = opts.body or ""
   if opts.onbodylength ~= nil and type(opts.onbodylength) ~= "function" then
-    return nil, "onbodylength must be a function"
+    conn:close(); return nil, "onbodylength must be a function"
   end
   if opts.onsend ~= nil and type(opts.onsend) ~= "function" then
-    return nil, "onsend must be a function"
+    conn:close(); return nil, "onsend must be a function"
   end
   if opts.onbodylength then
     local ok, length = pcall(opts.onbodylength, opts)
-    if not ok then return nil, "onbodylength callback error: " .. tostring(length) end
-    if type(length) ~= "number" then return nil, "onbodylength must return a number" end
+    if not ok then conn:close(); return nil, "onbodylength callback error: " .. tostring(length) end
+    if type(length) ~= "number" then conn:close(); return nil, "onbodylength must return a number" end
     body = ""
     opts._pure_lua_body_length = length
   end
   if opts.onsend then
+    -- Cap the accumulated upload at 64 MiB, matching the libcurl
+    -- backend's "onsend body exceeds 64MiB" guard (fan/http.c). Without
+    -- it a runaway callback would buffer the whole body in memory.
+    local MAX_ONSEND_BODY = 64 * 1024 * 1024
     local chunks = {}
+    local total = 0
     while true do
       local ok, chunk = pcall(opts.onsend, 16384)
-      if not ok then return nil, "onsend callback error: " .. tostring(chunk) end
+      if not ok then conn:close(); return nil, "onsend callback error: " .. tostring(chunk) end
       if chunk == nil then break end
-      if type(chunk) ~= "string" then return nil, "onsend must return string or nil" end
+      if type(chunk) ~= "string" then conn:close(); return nil, "onsend must return string or nil" end
+      total = total + #chunk
+      if total > MAX_ONSEND_BODY then
+        conn:close()
+        return nil, "onsend body exceeds 64MiB"
+      end
       chunks[#chunks + 1] = chunk
       if #chunk < 16384 then break end
     end
@@ -371,18 +402,19 @@ local function do_once(opts)
     local te = (headers["transfer-encoding"] or ""):lower()
     if te:find("chunked", 1, true) then
       local b, berr = read_chunked(reader)
-      if not b then conn:close(); return nil, berr end
+      if not b then conn:close(); return nil, berr or "connection closed" end
       if buffered then resp_body = b end
     elseif headers["content-length"] then
       local n = tonumber(headers["content-length"])
       if n and n > 0 then
         local b, berr = reader:read_n(n)
-        if not b then conn:close(); return nil, berr end
+        if not b then conn:close(); return nil, berr or "connection closed" end
         if buffered then resp_body = b end
       end
     else
       -- read until EOF (Connection: close semantics)
-      local b = reader:read_until_eof()
+      local b, berr = reader:read_until_eof()
+      if not b then conn:close(); return nil, berr or "connection closed" end
       if buffered then resp_body = b end
     end
   end
@@ -415,6 +447,7 @@ function M.request(opts)
       return nil, "oncomplete must be a function"
     end
     if not resp then
+      err = err or "request failed"
       if opts.oncomplete then
         local error_response = { status = 0, responseCode = 0, headers = {}, error = err }
         local ok, callback_err = pcall(opts.oncomplete, error_response)

@@ -164,7 +164,8 @@ static int l_open(lua_State *L) {
 static int l_close(lua_State *L) {
     db_t *d = check_db(L, 1);
     if (d->db) {
-        sqlite3_close(d->db);
+        int rc = sqlite3_close(d->db);
+        if (rc != SQLITE_OK) return push_sqlite_error(L, d->db, "close");
         d->db = NULL;
     }
     return 0;
@@ -199,6 +200,13 @@ static int l_query(lua_State *L) {
     int nargs = lua_gettop(L);
     int params = sqlite3_bind_parameter_count(st);
     for (int i = 0; i < params && i < nargs - 2; i++) {
+        int val_type = lua_type(L, 3 + i);
+        if (val_type != LUA_TNIL && val_type != LUA_TBOOLEAN &&
+            val_type != LUA_TNUMBER && val_type != LUA_TSTRING) {
+            sqlite3_finalize(st);
+            return luaL_error(L, "sqlite3: cannot bind Lua %s",
+                              lua_typename(L, val_type));
+        }
         int br = bind_one(L, st, i + 1, 3 + i);
         if (br != SQLITE_OK) {
             sqlite3_finalize(st);
@@ -348,7 +356,11 @@ static int l_rollback(lua_State *L) {
 
 static int db_gc(lua_State *L) {
     db_t *d = (db_t *)luaL_checkudata(L, 1, DB_MT);
-    if (d->db) { sqlite3_close(d->db); d->db = NULL; }
+    /* close_v2 (not close): if unfinalized statements still exist, plain
+     * sqlite3_close() returns SQLITE_BUSY and — because we then NULL the
+     * pointer — the connection handle leaks forever. close_v2 defers the
+     * actual release until the last statement is finalized. */
+    if (d->db) { sqlite3_close_v2(d->db); d->db = NULL; }
     return 0;
 }
 

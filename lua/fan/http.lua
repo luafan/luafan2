@@ -196,7 +196,9 @@ function M.request(opts)
     if o.cookiejar == nil then o.cookiejar = M._cookiejar end
     if o.cainfo    == nil then o.cainfo    = M._cainfo end
     if o.capath    == nil then o.capath    = M._capath end
-    return http_lua.request(o)
+    local resp, err = http_lua.request(o)
+    if not resp and err == nil and not o.oncomplete then err = "request failed" end
+    return resp, err
   end
 
   -- C backend: single-hop then redirect loop up here in the shim.

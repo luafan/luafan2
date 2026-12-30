@@ -24,6 +24,8 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <limits.h>
+#include <math.h>
 
 /* M21.2 — pull in OpenSSL + libevent-openssl symbols so conn_eventcb can
  * surface the *specific* handshake / socket reason instead of the generic
@@ -370,6 +372,23 @@ static int l_connect(lua_State *L) {
 
     bufferevent_setcb(bev, conn_readcb, NULL, conn_eventcb, c);
     bufferevent_enable(bev, EV_READ | EV_WRITE);
+    if (lua_type(L, 3) == LUA_TTABLE) {
+        lua_getfield(L, 3, "timeout");
+        if (lua_isnumber(L, -1)) {
+            double sec = lua_tonumber(L, -1);
+            if (!isfinite(sec) || sec < 0 || sec > (double)INT_MAX / 1000.0) {
+                lua_pop(L, 1);
+                conn_release_bev(c);
+                return luaL_error(L, "timeout out of range");
+            }
+            int ms = (int)(sec * 1000.0);
+            if (ms > 0) {
+                struct timeval tv = { ms / 1000, (ms % 1000) * 1000 };
+                bufferevent_set_timeouts(bev, &tv, &tv);
+            }
+        }
+        lua_pop(L, 1);
+    }
 
     if (bufferevent_socket_connect_hostname(bev, dns, AF_UNSPEC, host, port) < 0) {
         conn_release_bev(c);
@@ -1199,18 +1218,31 @@ static int l_connect_async(lua_State *L) {
     }
     lua_pop(L, 1);
 
-    /* M17-2: timeouts.  v1 fan.tcpd took seconds as a Lua number (may be
-     * fractional); convert to milliseconds and store as int for the timer
-     * arithmetic.  0 (unset field) means "no timeout" — v1 parity. */
+    /* M17-2: timeouts are seconds from Lua, stored as bounded milliseconds. */
     int connect_timeout_ms = 0, read_timeout_ms = 0, write_timeout_ms = 0;
     lua_getfield(L, 1, "connect_timeout");
-    if (lua_isnumber(L, -1)) connect_timeout_ms = (int)(lua_tonumber(L, -1) * 1000);
+    if (lua_isnumber(L, -1)) {
+        double sec = lua_tonumber(L, -1);
+        if (!isfinite(sec) || sec < 0 || sec > (double)INT_MAX / 1000.0)
+            return luaL_error(L, "connect_timeout out of range");
+        connect_timeout_ms = (int)(sec * 1000.0);
+    }
     lua_pop(L, 1);
     lua_getfield(L, 1, "read_timeout");
-    if (lua_isnumber(L, -1)) read_timeout_ms = (int)(lua_tonumber(L, -1) * 1000);
+    if (lua_isnumber(L, -1)) {
+        double sec = lua_tonumber(L, -1);
+        if (!isfinite(sec) || sec < 0 || sec > (double)INT_MAX / 1000.0)
+            return luaL_error(L, "read_timeout out of range");
+        read_timeout_ms = (int)(sec * 1000.0);
+    }
     lua_pop(L, 1);
     lua_getfield(L, 1, "write_timeout");
-    if (lua_isnumber(L, -1)) write_timeout_ms = (int)(lua_tonumber(L, -1) * 1000);
+    if (lua_isnumber(L, -1)) {
+        double sec = lua_tonumber(L, -1);
+        if (!isfinite(sec) || sec < 0 || sec > (double)INT_MAX / 1000.0)
+            return luaL_error(L, "write_timeout out of range");
+        write_timeout_ms = (int)(sec * 1000.0);
+    }
     lua_pop(L, 1);
 
     /* M17-2: caller-supplied evdns_base.  Pin the userdata so its __gc

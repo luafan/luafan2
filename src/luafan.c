@@ -176,6 +176,19 @@ static size_t utf8_seq_len(const unsigned char *s, size_t i, size_t len) {
     return n;
 }
 
+/* Public validator (see luafan.h): used by fan.websocket for RFC 6455
+ * §8.1 text-frame and §5.5.1 close-reason validation. */
+int fan_utf8_valid(const void *vs, size_t len) {
+    const unsigned char *s = (const unsigned char *)vs;
+    size_t i = 0;
+    while (i < len) {
+        size_t n = utf8_seq_len(s, i, len);
+        if (n == 0) return 0;
+        i += n;
+    }
+    return 1;
+}
+
 static int l_is_valid_utf8(lua_State *L) {
     /* v1 accepts nil / absent as "" (always valid). */
     size_t len = 0;

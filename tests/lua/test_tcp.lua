@@ -263,4 +263,29 @@ s:test("pause_read / resume_read cycle a receive around", function()
   T.eq(got2, "second")
 end)
 
+s:test("receive length timeout returns nil and an error", function()
+  local PORT = 24111
+  local server, call_ok, data, err, call_err
+  with_loop(function()
+    server = assert(fan.tcp.bind("127.0.0.1", PORT, function(conn)
+      conn:send("partial")
+      fan.sleep(1.0)
+      conn:close()
+    end))
+    call_ok, data, err = pcall(function()
+      local c = assert(fan.tcp.connect("127.0.0.1", PORT, { timeout = 0.05 }))
+      local got, got_err = c:receive(100)
+      c:close()
+      return got, got_err
+    end)
+    if not call_ok then call_err = data end
+    fan.loopbreak()
+  end)
+  if server then server:close() end
+  T.truthy(call_ok, "receive timeout raised: " .. tostring(call_err))
+  T.is_nil(data)
+  T.eq(type(err), "string", "receive timeout err=" .. tostring(err))
+  T.truthy(#err > 0)
+end)
+
 os.exit(T.run(s))

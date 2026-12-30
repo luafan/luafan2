@@ -30,6 +30,7 @@
 #include "../runtime/coro.h"
 #include <event2/event.h>
 #include <stdint.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -96,6 +97,41 @@ static int push_stmt_error(lua_State *L, MYSQL_STMT *st, const char *ctx) {
         lua_pushfstring(L, "mariadb: %s", ctx);
     }
     return 2;
+}
+
+/* Grow an expanded-SQL buffer without losing the original allocation on
+ * realloc failure. Returns 0 on success, -1 on OOM — on OOM the buffer is
+ * freed and set to NULL (callers must NOT free it again) and raise the Lua
+ * error themselves, because luaL_error longjmps. */
+static int grow_sql_buffer(char **buf, size_t *cap, size_t need) {
+    if (need <= *cap) return 0;
+    size_t next = *cap ? *cap : 64;
+    while (next < need) {
+        if (next > SIZE_MAX / 2) {
+            next = need;
+            break;
+        }
+        next *= 2;
+    }
+    char *grown = (char *)realloc(*buf, next);
+    if (!grown) {
+        free(*buf);
+        *buf = NULL;
+        *cap = 0;
+        return -1;
+    }
+    *buf = grown;
+    *cap = next;
+    return 0;
+}
+
+/* Grow variant whose capacity request cannot overflow size_t:
+ * returns -2 for arithmetic overflow and preserves the caller's buffer;
+ * grow_sql_buffer() returns -1 for realloc OOM and NULLs the buffer. */
+static int grow_sql_buffer_at(char **buf, size_t *cap,
+                              size_t olen, size_t extra) {
+    if (extra > SIZE_MAX - olen) return -2;
+    return grow_sql_buffer(buf, cap, olen + extra);
 }
 
 /* ---- connect ------------------------------------------------------------ */
@@ -486,105 +522,209 @@ static void push_column_value(lua_State *L, MYSQL_FIELD *f,
     }
 }
 
-/* Return an escaped literal for value at val_idx (owned pointer via
- * mysql_real_escape_string); caller must free with free(). */
-static char *escape_literal(lua_State *L, MYSQL *db, int val_idx, char *outbuf,
-                            size_t outbufcap, char **heap) {
-    /* outbuf: caller-provided small stack buffer for tiny values;
-     * heap:   set to non-NULL when we needed a malloc so caller frees it */
-    *heap = NULL;
-    int t = lua_type(L, val_idx);
-    if (t == LUA_TNIL) {
-        snprintf(outbuf, outbufcap, "NULL");
-        return outbuf;
+/* Expand '?' placeholders into a single malloc'd buffer in ONE pass.
+ *
+ * Design (replaces the old phmap bitmap + per-placeholder rescan and the
+ * separate escaped-literal heap): the lexer walks the SQL once, copying
+ * ordinary bytes and appending each real placeholder's escaped literal
+ * DIRECTLY at its output position. The only native allocation in flight
+ * is `out` itself, so every error path releases exactly that one buffer
+ * before raising — luaL_error longjmps, and with a single buffer there
+ * is no secondary allocation (placeholder map, escaped-literal copy) that
+ * a future edit could forget to free.
+ *
+ * Surplus args beyond the placeholder count keep the historical
+ * silently-ignored behavior: an argument is only ever touched when a '?'
+ * consumes it.
+ *
+ * Error semantics:
+ *   - OOM / unbindable type / oversized string: raises via luaL_error
+ *     for both the sync and the async caller.
+ *   - "more ? than params": when `err_more_params` is non-NULL the caller
+ *     gets NULL back with *err_more_params = 1 and converts it to its own
+ *     nil,err convention (sync db:query); otherwise (async, not yet
+ *     parked) it raises.
+ *
+ * Returns NULL also when nargs <= 0 — nothing to expand; the caller ships
+ * the original SQL. On success writes the length to *outlen. */
+static char *expand_sql(lua_State *L, MYSQL *db,
+                        const char *sql, size_t sqllen,
+                        int first_arg_idx, int nargs,
+                        size_t *outlen, int *err_more_params) {
+    if (err_more_params) *err_more_params = 0;
+    /* Callers hand sqllen (and the expanded length) to MariaDB's
+     * unsigned-long API, and `cap = sqllen + 32` must not wrap size_t.
+     * Guarded here so every path — including the no-args early return
+     * below, where the caller still casts sqllen — is covered. */
+    if (sqllen > ULONG_MAX || sqllen > SIZE_MAX - 32) {
+        luaL_error(L, "mariadb: SQL too large");
+        return NULL;
     }
-    if (t == LUA_TBOOLEAN) {
-        snprintf(outbuf, outbufcap, "%d", lua_toboolean(L, val_idx) ? 1 : 0);
-        return outbuf;
-    }
-    if (t == LUA_TNUMBER) {
+    if (nargs <= 0) return NULL;
+    size_t cap = sqllen + 32;
+    char *out = (char *)malloc(cap);
+    if (!out) { luaL_error(L, "mariadb: OOM"); return NULL; }
+    size_t olen = 0;
+    int argi = 0;
+    char quote = 0;
+    int line_comment = 0, block_comment = 0;
+
+    for (size_t i = 0; i < sqllen; i++) {
+        char c = sql[i];
+        /* pair=1: sql[i] and sql[i+1] form an atomic unit (escape sequence,
+         * comment marker, doubled quote) — both must be copied, and the
+         * lookahead byte must NOT re-enter the state machine. */
+        int pair = 0;
+
+        /* --- lexer context state (quotes / line & block comments) ---- */
+        if (line_comment) {
+            if (c == '\n') line_comment = 0;
+        } else if (block_comment) {
+            if (c == '*' && i + 1 < sqllen && sql[i + 1] == '/') {
+                block_comment = 0; pair = 1;
+            }
+        } else if (quote) {
+            if (c == '\\' && i + 1 < sqllen) pair = 1;
+            else if (c == quote) {
+                if (i + 1 < sqllen && sql[i + 1] == quote) pair = 1;
+                else quote = 0;
+            }
+        } else if (c == '\'' || c == '"' || c == '`') {
+            quote = c;
+        } else if (c == '-' && i + 1 < sqllen && sql[i + 1] == '-') {
+            line_comment = 1; pair = 1;
+        } else if (c == '#') {
+            line_comment = 1;
+        } else if (c == '/' && i + 1 < sqllen && sql[i + 1] == '*') {
+            block_comment = 1; pair = 1;
+        } else if (c == '?') {
+            /* --- real placeholder: append the escaped literal --------- */
+            argi++;
+            if (argi > nargs) {
+                free(out);
+                if (err_more_params) { *err_more_params = 1; return NULL; }
+                luaL_error(L, "mariadb: more ? than params");
+                return NULL;
+            }
+            int val_idx = first_arg_idx + argi - 1;
+            int t = lua_type(L, val_idx);
+            if (t == LUA_TSTRING) {
+                size_t n; const char *s = lua_tolstring(L, val_idx, &n);
+                /* One combined guard: n fits MariaDB's unsigned-long
+                 * length parameter AND olen + 2n + 3 cannot wrap size_t
+                 * (worst case: quote + 2n escaped bytes + quote + NUL). */
+                if (olen > SIZE_MAX - 3 ||
+                    n > ULONG_MAX || n > (SIZE_MAX - 3 - olen) / 2) {
+                    free(out);
+                    luaL_error(L, "mariadb: string parameter too large");
+                    return NULL;
+                }
+                int grc = grow_sql_buffer_at(&out, &cap, olen, 2 * n + 3);
+                if (grc != 0) {
+                    if (grc == -2) {
+                        free(out);
+                        luaL_error(L, "mariadb: expanded SQL too large");
+                    }
+                    luaL_error(L, "mariadb: OOM");
+                    return NULL;
+                }
+                out[olen++] = '\'';
+                unsigned long en = mysql_real_escape_string(
+                    db, out + olen, s, (unsigned long)n);
+                olen += en;
+                out[olen++] = '\'';
+                continue;
+            }
+            /* Small types format into a stack buffer, then append. */
+            char tmp[80];
+            int w;
+            if (t == LUA_TNIL) {
+                w = snprintf(tmp, sizeof tmp, "NULL");
+            } else if (t == LUA_TBOOLEAN) {
+                w = snprintf(tmp, sizeof tmp, "%d",
+                             lua_toboolean(L, val_idx) ? 1 : 0);
+            } else if (t == LUA_TNUMBER) {
 #if LUA_VERSION_NUM >= 503
-        if (lua_isinteger(L, val_idx)) {
-            snprintf(outbuf, outbufcap, LUA_INTEGER_FMT,
-                     lua_tointeger(L, val_idx));
-        } else
+                if (lua_isinteger(L, val_idx))
+                    w = snprintf(tmp, sizeof tmp, LUA_INTEGER_FMT,
+                                 lua_tointeger(L, val_idx));
+                else
 #endif
-        {
-            snprintf(outbuf, outbufcap, "%.17g", (double)lua_tonumber(L, val_idx));
+                    w = snprintf(tmp, sizeof tmp, "%.17g",
+                                 lua_tonumber(L, val_idx));
+            } else {
+                free(out);
+                luaL_error(L, "mariadb: cannot bind Lua %s",
+                           lua_typename(L, t));
+                return NULL;
+            }
+            if (w < 0 || (size_t)w >= sizeof tmp) {
+                free(out);
+                luaL_error(L, "mariadb: literal format overflow");
+                return NULL;
+            }
+            size_t ln = (size_t)w;
+            int grc = grow_sql_buffer_at(&out, &cap, olen, ln + 1);
+            if (grc != 0) {
+                if (grc == -2) {
+                    free(out);
+                    luaL_error(L, "mariadb: expanded SQL too large");
+                }
+                luaL_error(L, "mariadb: OOM");
+                return NULL;
+            }
+            memcpy(out + olen, tmp, ln);
+            olen += ln;
+            continue;
         }
-        return outbuf;
+
+        /* --- ordinary byte (or atomic pair): copy ---------------------- */
+        /* grow_sql_buffer frees + NULLs `out` on OOM, so raising here
+         * leaks nothing. */
+        int grc = grow_sql_buffer_at(&out, &cap, olen, pair ? 3 : 2);
+        if (grc != 0) {
+            if (grc == -2) {
+                free(out);
+                luaL_error(L, "mariadb: expanded SQL too large");
+            }
+            luaL_error(L, "mariadb: OOM");
+            return NULL;
+        }
+        out[olen++] = c;
+        if (pair) out[olen++] = sql[++i];
     }
-    if (t == LUA_TSTRING) {
-        size_t n; const char *s = lua_tolstring(L, val_idx, &n);
-        size_t bufsz = n * 2 + 3;
-        char *buf = (char *)malloc(bufsz);
-        if (!buf) { luaL_error(L, "mariadb: OOM in escape"); return NULL; }
-        buf[0] = '\'';
-        unsigned long en = mysql_real_escape_string(db, buf + 1, s, (unsigned long)n);
-        buf[en + 1] = '\'';
-        buf[en + 2] = '\0';
-        *heap = buf;
-        return buf;
+    out[olen] = '\0';
+    /* Callers cast the expanded length to MariaDB's unsigned-long API
+     * width; reject anything that would truncate. */
+    if (olen > ULONG_MAX) {
+        free(out);
+        luaL_error(L, "mariadb: expanded SQL too large");
+        return NULL;
     }
-    luaL_error(L, "mariadb: cannot bind Lua %s", lua_typename(L, t));
-    return NULL;
+    *outlen = olen;
+    return out;
 }
 
-/* db:query(sql [, params...]) -> array of row-maps.
- * Params are substituted in order for '?' placeholders using mysql_real_
- * escape_string. This keeps the wire representation identical to a plain
- * mysql_real_query and gives us untyped result parsing (server returns text). */
+/* db:query(sql [, params...]) -> array of row-maps. */
 static int l_query(lua_State *L) {
     mdb_t *d = check_db(L, 1);
     if (!d->db) return push_mysql_error(L, NULL, "query on closed db");
     size_t sqllen; const char *sql = luaL_checklstring(L, 2, &sqllen);
     int nargs = lua_gettop(L) - 2;
 
-    /* If there are no params, ship the SQL as-is. Otherwise expand '?'. */
-    char *expanded = NULL;
-    unsigned long expanded_len = 0;
-    if (nargs > 0) {
-        /* Build expanded SQL: walk sql, replace each '?' outside quotes with
-         * escaped literal. For simplicity we treat '?' anywhere; the M5.5.a
-         * test set never puts a '?' inside a string literal. */
-        size_t cap = sqllen + 32;
-        char *out = (char *)malloc(cap);
-        if (!out) return luaL_error(L, "mariadb: OOM");
-        size_t olen = 0;
-        int argi = 0;
-        for (size_t i = 0; i < sqllen; i++) {
-            char c = sql[i];
-            if (c != '?') {
-                if (olen + 1 >= cap) { cap *= 2; out = realloc(out, cap); if(!out) return luaL_error(L, "mariadb: OOM"); }
-                out[olen++] = c;
-                continue;
-            }
-            argi++;
-            if (argi > nargs) {
-                free(out);
-                return push_mysql_error(L, NULL, "more ? than params");
-            }
-            char stackbuf[64]; char *heap = NULL;
-            char *lit = escape_literal(L, d->db, 2 + argi, stackbuf,
-                                       sizeof(stackbuf), &heap);
-            size_t ln = strlen(lit);
-            while (olen + ln + 1 >= cap) {
-                cap = (olen + ln + 1) * 2;
-                out = realloc(out, cap);
-                if (!out) return luaL_error(L, "mariadb: OOM");
-            }
-            memcpy(out + olen, lit, ln);
-            olen += ln;
-            if (heap) free(heap);
-        }
-        out[olen] = '\0';
-        expanded = out;
-        expanded_len = (unsigned long)olen;
-    }
+    /* Expand '?' placeholders in one pass (expand_sql). NULL means either
+     * "nothing to expand" (no params) or the more-?-than-params sentinel,
+     * which the sync path surfaces as nil,err (the async path raises). */
+    size_t expanded_len = 0;
+    int more_params = 0;
+    char *expanded = expand_sql(L, d->db, sql, sqllen, 3, nargs,
+                                &expanded_len, &more_params);
+    if (!expanded && more_params)
+        return push_mysql_error(L, NULL, "more ? than params");
 
     if (mysql_real_query(d->db,
             expanded ? expanded : sql,
-            expanded ? expanded_len : (unsigned long)sqllen)) {
+            expanded ? (unsigned long)expanded_len : (unsigned long)sqllen)) {
         free(expanded);
         return push_mysql_error(L, d->db, "query");
     }
@@ -619,54 +759,6 @@ static int l_query(lua_State *L) {
     return 1;
 }
 
-/* Common: expand '?' placeholders using mysql_real_escape_string into a
- * malloc'd buffer. Returns malloc'd expanded SQL + writes *outlen; caller
- * frees. Returns NULL if nothing needed expanding. Raises via luaL_error
- * on OOM or type errors (caller has not yet parked). */
-static char *maybe_expand_sql(lua_State *L, MYSQL *db,
-                              const char *sql, size_t sqllen,
-                              int first_arg_idx, int nargs,
-                              size_t *outlen) {
-    if (nargs <= 0) return NULL;
-    size_t cap = sqllen + 32;
-    char *out = (char *)malloc(cap);
-    if (!out) { luaL_error(L, "mariadb: OOM"); return NULL; }
-    size_t olen = 0;
-    int argi = 0;
-    for (size_t i = 0; i < sqllen; i++) {
-        char c = sql[i];
-        if (c != '?') {
-            if (olen + 1 >= cap) {
-                cap *= 2; out = realloc(out, cap);
-                if (!out) { luaL_error(L, "mariadb: OOM"); return NULL; }
-            }
-            out[olen++] = c;
-            continue;
-        }
-        argi++;
-        if (argi > nargs) {
-            free(out);
-            luaL_error(L, "mariadb: more ? than params");
-            return NULL;
-        }
-        char stackbuf[64]; char *heap = NULL;
-        char *lit = escape_literal(L, db, first_arg_idx + argi - 1,
-                                   stackbuf, sizeof(stackbuf), &heap);
-        size_t ln = strlen(lit);
-        while (olen + ln + 1 >= cap) {
-            cap = (olen + ln + 1) * 2;
-            out = realloc(out, cap);
-            if (!out) { luaL_error(L, "mariadb: OOM"); return NULL; }
-        }
-        memcpy(out + olen, lit, ln);
-        olen += ln;
-        if (heap) free(heap);
-    }
-    out[olen] = '\0';
-    *outlen = olen;
-    return out;
-}
-
 /* Internal helper: start an async query (want_result=1) or exec (0).
  *
  * Two completion paths:
@@ -696,7 +788,7 @@ static int start_async(lua_State *L, int want_result) {
     size_t sqllen; const char *sql = luaL_checklstring(L, 2, &sqllen);
     int nargs = lua_gettop(L) - 2;
     size_t exp_len = 0;
-    char *expanded = maybe_expand_sql(L, d->db, sql, sqllen, 3, nargs, &exp_len);
+    char *expanded = expand_sql(L, d->db, sql, sqllen, 3, nargs, &exp_len, NULL);
 
     const char *send_sql;
     unsigned long send_len;
@@ -1028,12 +1120,16 @@ static int st_columns(lua_State *L) {
             unsigned long actual = s->col_length[i];
             /* handle truncation: reallocate + refetch this column */
             if (actual > s->col_buflen[i]) {
+                char *nb = (char *)malloc(actual + 1);
+                if (!nb) return luaL_error(L, "mariadb: OOM in columns");
                 free(s->col_buf[i]);
-                s->col_buf[i] = malloc(actual + 1);
+                s->col_buf[i] = nb;
                 s->col_buflen[i] = actual + 1;
-                s->cols[i].buffer = s->col_buf[i];
+                s->cols[i].buffer = nb;
                 s->cols[i].buffer_length = actual + 1;
-                mysql_stmt_fetch_column(s->stmt, &s->cols[i], i, 0);
+                if (mysql_stmt_fetch_column(s->stmt, &s->cols[i], i, 0)) {
+                    return push_stmt_error(L, s->stmt, "fetch_column");
+                }
             }
             /* type-aware conversion: use metadata */
             if (f) {

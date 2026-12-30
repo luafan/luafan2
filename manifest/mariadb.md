@@ -1,0 +1,9 @@
+# fan.mariadb — SQL expansion safety
+
+The MariaDB binding supports synchronous and asynchronous query paths plus prepared statements. Positional `?` expansion recognizes SQL string, identifier, line-comment, and block-comment contexts, so literal or commented question marks are not substituted. Expansion is a **single-pass lexer** (`expand_sql`, shared by the sync and async paths) that appends each escaped literal — strings written by `mysql_real_escape_string` **directly into the output buffer** — replacing both the old per-`?` full rescan (O(len × placeholders)) and the intermediate placeholder-map / escaped-literal heap allocations (previously each `?` rescan was O(len × placeholders), and the map/heap needed separate error-path cleanup).
+
+The output buffer is the **only** native allocation in flight during expansion; every error path releases it before raising via `luaL_error` (invalid bind types raise `cannot bind Lua <type>`). Length arithmetic is overflow-guarded end to end: `sqllen`/expanded-length are rejected beyond `ULONG_MAX` or `SIZE_MAX - 32` before MariaDB's unsigned-long API ever sees a truncating cast, string parameters are checked against both the `unsigned long` width and `olen + 2n + 3` size_t wraparound, growth requests go through an overflow-checked helper, and `snprintf` return values are validated. The sync `db:query` surfaces "more ? than params" as `nil, err` while the async path raises, preserving the historical conventions; surplus arguments beyond the placeholder count keep the silently-ignored behavior.
+
+## Tests
+
+`tests/lua/test_mariadb.lua` covers the literal-question-mark regression, escaping, CRUD, prepared statements, transactions, UTF-8, and an invalid-bind-type exception-path regression (200-iteration pcall loop; LSan catches any leak at exit). `test_mariadb_async.lua` covers async expansion and teardown. Normal and ASan runs pass.

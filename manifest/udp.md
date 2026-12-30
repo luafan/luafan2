@@ -135,8 +135,10 @@ finite watchdog so a host/container that accepts membership but drops
 loopback packets cannot hang the complete suite; delivery is still
 asserted when the environment provides it.
 
-`tests/lua/test_udp_async.lua` (15 cases) — all three modes green
-(normal / --asan / --coverage; C 85.4%, Lua 90.43%). Covers happy path
-(self+data+dest), default-destination send, send_req+onsendready,
-getPort, rebind, close idempotence, rejection paths, silent-drain when
-onread is unset, and the fan.udpd shim.
+`tests/lua/test_udp_async.lua` (15 cases) — normal and ASan green; the
+coverage suite reaches this test after the earlier suites, but the current
+coverage run is limited by the intentionally heavy 65 MiB WebSocket
+fragmentation case. Covers happy path (self+data+dest), default-destination
+send, send_req+onsendready, getPort, rebind, close idempotence, rejection
+paths, validation of nonblocking/event registration and default-port bounds,
+silent-drain when onread is unset, and the fan.udpd shim.

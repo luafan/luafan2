@@ -588,7 +588,7 @@ static int udp_async_open_socket(udp_async_t *u, const char **err) {
     }
     int fd = socket(family, SOCK_DGRAM, 0);
     if (fd < 0) { *err = strerror(errno); return -1; }
-    make_nonblocking(fd);
+    if (make_nonblocking(fd) != 0) { *err = "failed to set nonblocking"; close(fd); return -1; }
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 
@@ -627,7 +627,10 @@ static int udp_async_open_socket(udp_async_t *u, const char **err) {
     struct event_base *base = fan_loop_current_base();
     u->ev = event_new(base, fd, EV_READ | EV_PERSIST, udp_async_readcb, u);
     if (!u->ev) { close(fd); u->fd = -1; *err = "event_new failed"; return -1; }
-    event_add(u->ev, NULL);
+    if (event_add(u->ev, NULL) != 0) {
+        event_free(u->ev); u->ev = NULL; close(fd); u->fd = -1;
+        *err = "event_add failed"; return -1;
+    }
     return 0;
 }
 
@@ -665,6 +668,10 @@ static int l_udp_new_async(lua_State *L) {
     lua_getfield(L, 1, "port");
     if (lua_isnumber(L, -1)) def_port = (int)lua_tointeger(L, -1);
     lua_pop(L, 1);
+    if (def_port < 0 || def_port > 65535) {
+        lua_pop(L, 1);
+        return luaL_error(L, "port out of range");
+    }
 
     int on_read_ref = LUA_NOREF, on_sendready_ref = LUA_NOREF;
     lua_getfield(L, 1, "onread");

@@ -236,10 +236,11 @@ for the full story.
 ## Tests
 
 Contract-level assertions live in `tests/lua/test_tcp_async.lua`
-(41 cases) and `tests/lua/test_tcp.lua` (11 cases). M21 TLS
+(41 cases) and `tests/lua/test_tcp.lua` (12 cases). M21 TLS
 pinning + diagnostics are covered by `tests/lua/test_http_tls.lua`
 (9 cases; three exercise the tcp.c error surface directly via bad
-host / closed port / bad DNS). `tests/lua/test_tls_lifecycle.lua`
+host / closed port / bad DNS). The coroutine TCP suite also covers
+bounded `timeout` handling for a partial length read. `tests/lua/test_tls_lifecycle.lua`
 adds five lease-focused cases: default-context close, custom-CA
 cache release, sync GC, async terminal disconnect, and async
 reconnect after peer EOF.

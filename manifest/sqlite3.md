@@ -61,7 +61,7 @@ OPEN_READONLY OPEN_READWRITE OPEN_CREATE OPEN_URI OPEN_MEMORY
 
 | Method | Notes |
 |---|---|
-| `db:close()` | Idempotent; safe to call twice. |
+| `db:close()` | Idempotent; returns a SQLite error when statements keep the handle busy, leaving it open until they are finalized. The `__gc` path uses `sqlite3_close_v2`, so dropping a db with unfinalized statements defers the release instead of leaking the handle. |
 | `db:exec(sql)` / `db:execute(sql)` | Returns `changes` on success, `nil,err` on failure.  No bind params — use `prepare` or `query` for parameterised. |
 | `db:query(sql [, params...])` | luafan2 shortcut: array of row-maps.  Not in lsqlite3. |
 | `db:nrows(sql)` / `db:rows(sql)` / `db:urows(sql)` | Iterators — map / array / unpacked returns.  Auto-finalize on end. |

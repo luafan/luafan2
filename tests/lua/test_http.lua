@@ -31,12 +31,14 @@ local s = T.suite("fan.http client (M4)")
 -- drive a coroutine body until it finishes; guarantees loopbreak + reraise
 local function run(body)
   local caught
+  local finished = false
   fan.spawn(function()
     local ok, err = pcall(body)
-    if not ok then caught = err end
+    if not ok then caught = err or "coroutine failed with nil error" end
+    finished = true
     fan.loopbreak()
   end)
-  fan.loop()
+  while not finished do fan.loop() end
   if caught then error(caught, 0) end
 end
 
@@ -616,6 +618,62 @@ s:test("M20.2: Lua backend buffered=false leaves response.body empty", function(
   T.not_nil(resp)
   T.eq(resp.body, "", "buffered=false must leave body empty")
   T.eq(table.concat(pieces), "big-payload")
+end)
+
+s:test("Lua backend timeout aborts a stalled response", function()
+  local PORT = 24438
+  local server, resp, err
+  run(function()
+    server = assert(fan.tcp.bind("127.0.0.1", PORT, function(conn)
+      local req = read_request(conn)
+      conn:send("HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n")
+      fan.sleep(1.0)
+      conn:close()
+    end))
+    resp, err = http.request({
+      backend = "lua", url = BASE .. PORT .. "/stall", timeout = 0.05,
+    })
+  end)
+  if server then server:close() end
+  T.is_nil(resp)
+  T.eq(type(err), "string", "timeout err=" .. tostring(err) .. " resp=" .. tostring(resp))
+  T.truthy(#err > 0, "timeout err must not be empty")
+end)
+
+s:test("Lua backend rejects an oversized response header line", function()
+  local PORT = 24439
+  local server, resp, err
+  run(function()
+    server = assert(fan.tcp.bind("127.0.0.1", PORT, function(conn)
+      local req = read_request(conn)
+      conn:send("HTTP/1.1 200 OK\r\nX-Huge: " .. string.rep("h", 1024 * 1024) ..
+        "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+      conn:close()
+    end))
+    resp, err = http.request({backend = "lua", url = BASE .. PORT .. "/huge"})
+  end)
+  if server then server:close() end
+  T.is_nil(resp)
+  T.truthy(err)
+end)
+
+s:test("Lua backend caps onsend upload body at 64MiB", function()
+  local PORT = 24440
+  local resp, err
+  run(function()
+    local server = assert(fan.tcp.bind("127.0.0.1", PORT, function(conn)
+      conn:close()
+    end))
+    -- 5 x 16MiB chunks: the cap must trip after the 5th (80MiB > 64MiB)
+    -- without ever connecting, matching the libcurl backend's cap.
+    resp, err = http.request({
+      backend = "lua", url = BASE .. PORT .. "/upload", method = "POST",
+      onsend = function() return string.rep("z", 16 * 1024 * 1024) end,
+    })
+    server:close()
+  end)
+  T.is_nil(resp)
+  T.truthy(err and err:find("64MiB", 1, true), tostring(err))
 end)
 
 os.exit(T.run(s))

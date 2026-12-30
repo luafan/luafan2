@@ -24,6 +24,7 @@
  */
 #include "websocket.h"
 #include "zlib_wrap.h"
+#include "../luafan.h"
 #include "../runtime/coro.h"
 #include "../runtime/loop.h"
 
@@ -211,6 +212,7 @@ int fan_ws_parse_frame(struct evbuffer *in, fan_ws_frame_t *out,
 int fan_ws_encode_frame(struct evbuffer *out,
                         int fin, int opcode, int rsv1,
                         const char *payload, size_t plen) {
+    if (opcode >= 0x8 && (!fin || rsv1 || plen > 125)) return -1;
     unsigned char hdr[10];
     size_t hlen;
     hdr[0] = (unsigned char)((fin ? 0x80 : 0) |
@@ -594,13 +596,19 @@ static int ws_is_live(fan_ws_conn_t *w) {
     return (w->flags & WS_ST_EVCON_LIVE) && !(w->flags & WS_ST_EOF) && w->bev;
 }
 
-/* Append to the fragment buffer. Grows on demand. */
+#define FAN_WS_MAX_MESSAGE (64u * 1024u * 1024u)
+
+/* Append to the fragment buffer. Grows on demand with a total cap. */
 static int ws_msg_append(fan_ws_conn_t *w, const char *data, size_t n) {
     if (n == 0) return 0;
+    if (w->msg_len > FAN_WS_MAX_MESSAGE || n > FAN_WS_MAX_MESSAGE - w->msg_len) return -2;
     size_t need = w->msg_len + n;
     if (need > w->msg_cap) {
         size_t cap = w->msg_cap ? w->msg_cap : 256;
-        while (cap < need) cap *= 2;
+        while (cap < need) {
+            if (cap > FAN_WS_MAX_MESSAGE / 2) { cap = FAN_WS_MAX_MESSAGE; break; }
+            cap *= 2;
+        }
         char *nb = (char *)realloc(w->msg_buf, cap);
         if (!nb) return -1;
         w->msg_buf = nb;
@@ -642,6 +650,7 @@ static int ws_write_frame(fan_ws_conn_t *w, int fin, int opcode, int rsv1,
  * parked recv or queue it for the next recv() call. */
 static void ws_deliver_message(fan_ws_conn_t *w) {
     const char *op = (w->msg_op == FAN_WS_OP_TEXT) ? "text" : "binary";
+    int was_text = (w->msg_op == FAN_WS_OP_TEXT);
     char  *body = w->msg_buf;
     size_t len  = w->msg_len;
     int   deflated = w->msg_deflated;
@@ -677,6 +686,18 @@ static void ws_deliver_message(fan_ws_conn_t *w) {
         }
         body = inflated;
         len  = ilen;
+    }
+
+    /* RFC 6455 §8.1: a TEXT message must be valid UTF-8 (checked after
+     * any permessage-deflate inflate). Fail the connection with close
+     * code 1007 instead of delivering the bad payload. */
+    if (was_text && !fan_utf8_valid(body, len)) {
+        free(body);
+        static const char C1007[2] = { '\x03', '\xef' };
+        ws_write_frame(w, 1, FAN_WS_OP_CLOSE, 0, C1007, sizeof C1007);
+        w->err = "protocol error: invalid UTF-8 in text message";
+        w->flags |= WS_ST_EOF;
+        return;
     }
 
     if (w->co && w->co_ref != LUA_NOREF) {
@@ -765,6 +786,30 @@ static void ws_readcb(struct bufferevent *bev, void *arg) {
             break;
         }
         case FAN_WS_OP_CLOSE: {
+            /* RFC 6455 §5.5.1: the payload is either empty or carries a
+             * 2-byte status code (never 1 byte); the code must not be a
+             * reserved one (§7.4.1), and any reason must be valid UTF-8.
+             * On violation, drop the connection WITHOUT echoing. */
+            int close_ok = 1;
+            if (f.plen == 1) {
+                close_ok = 0;
+            } else if (f.plen >= 2) {
+                unsigned code = ((unsigned char)f.payload[0] << 8) |
+                                 (unsigned char)f.payload[1];
+                if (code < 1000 || code > 4999 ||
+                    code == 1004 || code == 1005 || code == 1006 ||
+                    (code >= 1015 && code <= 2999)) close_ok = 0;
+                else if (f.plen > 2 &&
+                         !fan_utf8_valid(f.payload + 2, f.plen - 2))
+                    close_ok = 0;
+            }
+            if (!close_ok) {
+                fan_ws_frame_dispose(&f);
+                w->err = "protocol error: invalid close frame";
+                w->flags |= WS_ST_EOF | WS_ST_CLOSE_SENT;
+                ws_fail_parked(w, w->err);
+                return;
+            }
             /* echo close + tear down (send-side only; keep bev alive
              * until :close / __gc so the parked recv can wake first) */
             if (!(w->flags & WS_ST_CLOSE_SENT)) {
@@ -788,12 +833,15 @@ static void ws_readcb(struct bufferevent *bev, void *arg) {
             }
             w->msg_op = f.opcode;
             w->msg_deflated = f.rsv1 ? 1 : 0;
-            if (f.plen > 0 && ws_msg_append(w, f.payload, f.plen) != 0) {
-                fan_ws_frame_dispose(&f);
-                w->err = "oom";
-                w->flags |= WS_ST_EOF;
-                ws_fail_parked(w, w->err);
-                return;
+            if (f.plen > 0) {
+                int arc = ws_msg_append(w, f.payload, f.plen);
+                if (arc != 0) {
+                    fan_ws_frame_dispose(&f);
+                    w->err = (arc == -2) ? "message too large" : "oom";
+                    w->flags |= WS_ST_EOF;
+                    ws_fail_parked(w, w->err);
+                    return;
+                }
             }
             int fin = f.fin;
             fan_ws_frame_dispose(&f);
@@ -815,12 +863,15 @@ static void ws_readcb(struct bufferevent *bev, void *arg) {
                 ws_fail_parked(w, w->err);
                 return;
             }
-            if (f.plen > 0 && ws_msg_append(w, f.payload, f.plen) != 0) {
-                fan_ws_frame_dispose(&f);
-                w->err = "oom";
-                w->flags |= WS_ST_EOF;
-                ws_fail_parked(w, w->err);
-                return;
+            if (f.plen > 0) {
+                int arc = ws_msg_append(w, f.payload, f.plen);
+                if (arc != 0) {
+                    fan_ws_frame_dispose(&f);
+                    w->err = (arc == -2) ? "message too large" : "oom";
+                    w->flags |= WS_ST_EOF;
+                    ws_fail_parked(w, w->err);
+                    return;
+                }
             }
             int fin = f.fin;
             fan_ws_frame_dispose(&f);
@@ -1067,6 +1118,23 @@ static int l_ws_close(lua_State *L) {
         int code = (int)luaL_optinteger(L, 2, 1000);
         size_t rlen = 0;
         const char *reason = luaL_optlstring(L, 3, "", &rlen);
+        if (code < 1000 || code > 4999 ||
+            (code >= 1015 && code <= 2999) ||
+            code == 1004 || code == 1005 || code == 1006) {
+            lua_pushnil(L);
+            lua_pushliteral(L, "invalid close code");
+            return 2;
+        }
+        if (rlen > 0 && !fan_utf8_valid(reason, rlen)) {
+            lua_pushnil(L);
+            lua_pushliteral(L, "close reason must be valid UTF-8");
+            return 2;
+        }
+        if (rlen > 123) {
+            lua_pushnil(L);
+            lua_pushliteral(L, "control frame payload too large");
+            return 2;
+        }
         /* payload: 2-byte big-endian code + reason */
         size_t plen = 2 + rlen;
         char stack_buf[128];
@@ -1079,8 +1147,13 @@ static int l_ws_close(lua_State *L) {
         buf[0] = (char)((code >> 8) & 0xff);
         buf[1] = (char)(code & 0xff);
         if (rlen > 0) memcpy(buf + 2, reason, rlen);
-        ws_write_frame(w, 1, FAN_WS_OP_CLOSE, 0, buf, plen);
+        int write_rc = ws_write_frame(w, 1, FAN_WS_OP_CLOSE, 0, buf, plen);
         if (buf != stack_buf) free(buf);
+        if (write_rc != 0) {
+            lua_pushnil(L);
+            lua_pushliteral(L, "write failed");
+            return 2;
+        }
         w->flags |= WS_ST_CLOSE_SENT;
     }
 
