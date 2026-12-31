@@ -244,12 +244,13 @@ end
 -- Both backends must reject a CLOSE frame carrying a reserved status code
 -- (RFC 6455 §7.4.1: 1004-1006, 1015-2999) without echoing it.
 local function test_invalid_close_code(backend, PORT)
-  local server, err_seen
+  local server, err_seen, state_seen
   run(function()
     server = assert(httpd.bind{ backend = backend, port = PORT, handler = function(req)
       local ws = assert(req:websocket_accept())
       local _, err = ws:recv()
       err_seen = err
+      state_seen = ws:state()
     end })
     local c = assert(fan.tcp.connect("127.0.0.1", PORT))
     do_handshake(c, "/badclose")
@@ -263,6 +264,7 @@ local function test_invalid_close_code(backend, PORT)
   end)
   if server then server:close() end
   T.truthy(err_seen and err_seen:find("invalid close", 1, true), tostring(err_seen))
+  T.eq(state_seen, "closed")
 end
 
 s:test("C backend rejects CLOSE with reserved status code", function()
@@ -307,12 +309,13 @@ end)
 -- Invalid UTF-8 in a TEXT message must fail the connection (RFC 6455 §8.1,
 -- close code 1007). BINARY frames carrying the same bytes stay legal.
 local function test_invalid_utf8_text(backend, PORT)
-  local server, err_seen
+  local server, err_seen, state_seen
   run(function()
     server = assert(httpd.bind{ backend = backend, port = PORT, handler = function(req)
       local ws = assert(req:websocket_accept())
       local _, err = ws:recv()
       err_seen = err
+      state_seen = ws:state()
     end })
     local c = assert(fan.tcp.connect("127.0.0.1", PORT))
     do_handshake(c, "/badutf8")
@@ -326,6 +329,7 @@ local function test_invalid_utf8_text(backend, PORT)
   end)
   if server then server:close() end
   T.truthy(err_seen and err_seen:find("UTF-8", 1, true), tostring(err_seen))
+  T.eq(state_seen, "closed")
 end
 
 s:test("C backend fails connection on invalid UTF-8 text frame", function()

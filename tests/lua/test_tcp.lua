@@ -87,6 +87,27 @@ s:test("invalid connect timeout rejects without leaking the parked connect", fun
   T.eq(seen, #cases)
 end)
 
+s:test("valid connect timeout values preserve the connection contract", function()
+  local PORT = 24110
+  local server, received = nil, 0
+  with_loop(function()
+    server = assert(fan.tcp.bind("127.0.0.1", PORT, function(conn)
+      received = conn:receive()
+      conn:close()
+    end))
+    local c1 = assert(fan.tcp.connect("127.0.0.1", PORT, { timeout = 0 }))
+    c1:send("zero")
+    c1:close()
+    local c2 = assert(fan.tcp.connect("127.0.0.1", PORT, { timeout = 1.0 }))
+    c2:send("fractional-path")
+    c2:close()
+    fan.sleep(0.05)
+    fan.loopbreak()
+  end)
+  if server then server:close() end
+  T.eq(received, "fractional-path")
+end)
+
 s:test("concurrent connections all echo", function()
   local PORT = 24103
   local N = 8

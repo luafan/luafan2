@@ -43,6 +43,13 @@ if [ "${SKIP_MARIADB:-0}" != "1" ]; then
         # server-class hardware, ~500ms on x86 dev boxes) is uncapped.
         sleep 0.1
     done
+
+    # Provision the database used by the ctxpool integration case. The test
+    # recreates its schema, but the database must exist before the pool's
+    # configured connection is opened. Keep this idempotent for every run.
+    mariadb --protocol=socket --socket=/run/mysqld/mysqld.sock \
+            --user=root --batch --skip-column-names \
+            -e 'CREATE DATABASE IF NOT EXISTS `lf2_ctxpool_test`'
 fi
 
 # Hand off to whatever `docker run` asked for (default is /bin/bash from
